@@ -112,16 +112,29 @@ def process_identity(pid):
     finally: kernel.CloseHandle(handle)
 
 
-def prepare_launch(argv, *, env=None):
+# 仅允许已核验的 Windows 构建读取元数据，不授予命令回执解析能力。
+METADATA_BUILDS = {'0.177.4': 'a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b'}
+
+
+def metadata_build(version, identity):
+    return version in METADATA_BUILDS and identity and identity.get('sha256') == METADATA_BUILDS[version]
+
+
+def prepare_launch(argv, *, env=None, metadata_only=False):
     if len(argv) != 1 or Path(argv[0]).suffix.lower() != '.exe':
         raise ValueError('Producer tracking requires a native executable')
     before = file_identity(argv[0])
     result = subprocess.run([before['path'],'--version'],capture_output=True,text=True,timeout=15,env=env,
                             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     match = re.fullmatch(r'codex-cli ([^\s]+)\s*',result.stdout)
-    if result.returncode or not match or match[1] not in SUPPORTED_VERSIONS or file_identity(before['path']) != before:
+    if (result.returncode or not match or
+            (match[1] not in SUPPORTED_VERSIONS and not (metadata_only is True and metadata_build(match[1], before)))
+            or file_identity(before['path']) != before):
         raise ValueError('Unsupported or changed producer build')
-    return {'file':before,'version':match[1]}
+    launch = {'file':before,'version':match[1]}
+    if match[1] not in SUPPORTED_VERSIONS:
+        launch['metadata_only'] = True
+    return launch
 
 
 def attach_process(launch, process):

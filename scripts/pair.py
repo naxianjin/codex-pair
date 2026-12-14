@@ -49,6 +49,10 @@ def build_parser():
     commands=parser.add_subparsers(dest='command',required=True)
     def command(name,help_text):
         return commands.add_parser(name,help=help_text,parents=[common])
+    cmd=command('plan-work','离线预排未派发工作，不读写协作状态')
+    group=cmd.add_mutually_exclusive_group(required=True)
+    group.add_argument('--input-file')
+    group.add_argument('--input-stdin',action='store_true')
     def body(cmd,required=False):
         group=cmd.add_mutually_exclusive_group(required=required)
         group.add_argument('--body',help='消息或结果正文')
@@ -595,12 +599,16 @@ def resolve_state_root(args, home, pair_id):
 
 
 def execute(args):
+    if args.command=='plan-work':
+        try:from .pair_balance import plan_work
+        except ImportError:from pair_balance import plan_work
+        return plan_work(read_json(args.input_file))
     if args.command in ('doctor','diagnose-blockers'):
         try:from .pair_diagnostics import diagnose
         except ImportError:from pair_diagnostics import diagnose
         if not getattr(args,'pair',None) or not getattr(args,'state_root',None):
             raise PairError('Explicit state required / 只读诊断须显式指定 --pair 和 --state-root')
-        return diagnose(args.state_root,args.pair,task_id=args.task)
+        return diagnose(args.state_root,args.pair,task_id=args.task,overview=getattr(args,'overview',False))
     if args.command in ('start','accept','bridge'):
         try:from . import pair_windows
         except ImportError:import pair_windows
@@ -837,6 +845,10 @@ def main(argv=None):
         result=execute(args)
         if getattr(args,'json',False):
             print(json.dumps({'ok':True,'result':result},ensure_ascii=False))
+        elif getattr(args,'overview',False):
+            try:from .pair_diagnostics import render_overview
+            except ImportError:from pair_diagnostics import render_overview
+            print(render_overview(result))
         else:
             print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0

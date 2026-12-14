@@ -1,5 +1,17 @@
 # 多成员阶段命令与输入
 
+## 离线预排与状态概览
+
+A 可在 assign 前执行 `python scripts/pair.py --json plan-work --input-stdin`，或用 `--input-file 计划.json` 提供 UTF-8 内容。
+
+```json
+{"seats":2,"units":[{"id":"api","effort":5,"allow":["src/api/"],"resources":["db"]},{"id":"docs","effort":2,"allow":["docs/"]},{"id":"check","effort":3,"allow":["tests/"],"depends_on":["api"]}]}
+```
+
+仅输入尚未派发的候选项，1–128 项，席位默认 2，可设 2–4。工作量取 1、2、3、5、8。示例先并行 api 和 docs，再做 check。每批先选就绪的大项，按标识打破平局。重叠路径、同名资源和依赖顺序限制并行。总工作量小于 5 或所有批次均为单项时，建议一人按序完成。预排不读项目、账号或状态库，无法识别漏填的依赖、资源或已开工项。正式派发仍需核对现场并走原准入与审核流程。
+
+`python scripts/pair.py doctor --overview --pair ID --state-root ROOT` 只读全队快照。加 `--json` 获取结构化数据。在线和核验标记来自数据库，额度过期或缺失时按未知处理。负载含估算，观测 token 不代表计费量。旧库缺少的数据用短横线表示。查看具体阻塞用 `doctor --task TASK`。
+
 这是当前源码的接口说明，不是所有平台或完整故障矩阵的验收声明。验证范围见 [validation-handoff-four-cli.md](validation-handoff-four-cli.md)。安装仅按用户明确范围进行；活动桥和冻结候选不能热替换，须核实旧执行终态、备份并安全切换。
 
 所有命令沿用 `scripts/pair.py`，保留公共 `--pair <ID> --state-root <根> --codex-home <本窗口配置目录> --json`。带身份的操作从原窗口actor_cwd运行，使用 `--member A/B/C/D --session <原UUID> --worktree <actor_cwd>`；业务文件和Git使用登记workspace，不能改原会话根cwd。实际提供方、模型和会话通过本窗口官方API核对，不能手填别人身份。

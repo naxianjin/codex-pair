@@ -139,6 +139,55 @@ def pool_key(account, home):
     return hashlib.sha256(str(key or home).lower().encode('utf-8')).hexdigest()
 
 
+def plan_work(data):
+    """对未派发的候选项分批。依赖必须在前一批或更早完成。"""
+    try:
+        from .pair_core import identifier, normalize_scopes, scopes_overlap
+    except ImportError:
+        from pair_core import identifier, normalize_scopes, scopes_overlap
+    if not isinstance(data, dict) or set(data) - {'units','seats'}:
+        raise ValueError('仅接受 units 和 seats')
+    units, seats = data.get('units'), data.get('seats', 2)
+    if type(seats) is not int or not 2 <= seats <= 4 or not isinstance(units,list) or not 1 <= len(units) <= 128:
+        raise ValueError('须提供 1–128 个候选项和 2–4 个席位')
+    work = {}
+    for item in units:
+        if not isinstance(item,dict) or set(item) - {'id','effort','allow','resources','depends_on'}:
+            raise ValueError('候选项字段不合法')
+        key = identifier(item.get('id'))
+        effort = item.get('effort')
+        if key in work or type(effort) is not int or effort not in (1,2,3,5,8):
+            raise ValueError('标识重复或工作量不合法')
+        for field in ('allow','resources','depends_on'):
+            values = item.get(field,[])
+            if not isinstance(values,list) or not all(isinstance(v,str) and v.strip() for v in values):
+                raise ValueError('范围、资源和依赖须为非空字符串列表')
+        work[key] = (effort, normalize_scopes(item.get('allow',[])),
+                     {r.strip().casefold() for r in item.get('resources',[])}, set(item.get('depends_on',[])))
+    if any(deps - work.keys() for _,_,_,deps in work.values()):
+        raise ValueError('存在未声明的依赖项')
+    total = sum(row[0] for row in work.values())
+    pending, batches = set(work), []
+    while pending:
+        ready = [k for k in pending if not work[k][3] & pending]
+        if not ready:
+            raise ValueError('候选项存在循环依赖')
+        batch = []
+        for key in sorted(ready, key=lambda k:(-work[k][0],k)):
+            _,paths,resources,_ = work[key]
+            if any(resources & work[k][2] or scopes_overlap(paths,work[k][1]) for k in batch):
+                continue
+            batch.append(key)
+            if total < 5 or len(batch) == seats:
+                break
+        pending.difference_update(batch)
+        batches.append(batch)
+    parallel = any(len(batch)>1 for batch in batches)
+    return {'advisory_only':True, 'total_effort':total, 'batches':batches,
+            'recommendation':'parallel' if parallel else 'single_owner',
+            'reason':'small_scope' if total<5 else ('independent_work' if parallel else 'serial_constraints')}
+
+
 def choose(candidates, effort, quotas, loads):
     if not candidates:return None,'no_safe_member'
     eligible=[m for m in candidates if not (quotas[m].get('reliability')=='fresh' and quotas[m].get('remaining')==0)]

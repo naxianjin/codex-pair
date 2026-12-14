@@ -10,8 +10,8 @@ description: 让用户已打开的两个到四个Codex CLI分工、交接和独�
 ## 先按当前任务选入口
 
 - 开始、加入、换人或让位时读[原窗口与成员](references/member-workflow.md)。新轮第一个成功创建者为 A，受邀者为 B，可再邀 C/D。已有工作按原 ID 恢复，不重新分配。每人默认在项目 `.codex-pair/worktrees/` 下独立开发。
-- A 规划、成员交付、独立审核、返修或整合时读[阶段工作与审核](references/stage-workflow.md)。命令字段查[团队命令](references/team-commands.md)对应小节。普通结果只需按下方步骤接收。
-- 审批、额度、暂停和恢复查[控制与额度](references/control-workflow.md)。只读诊断使用 `doctor` 或 `diagnose-blockers`，显式指定 pair 和 state-root。CLI 变化先做[兼容性预检](references/cli-compatibility.md)。
+- A 规划、成员交付、独立审核、返修或整合时读[阶段工作与审核](references/stage-workflow.md)。候选任务较多时先用 `plan-work` 核对依赖和写入冲突，小任务优先由一人完成。命令字段查[团队命令](references/team-commands.md)对应小节。普通结果只需按下方步骤接收。
+- 审批、额度、暂停和恢复查[控制与额度](references/control-workflow.md)。全队只读概览用 `doctor --overview`。详细诊断使用 `doctor` 或 `diagnose-blockers`，显式指定 pair 和 state-root。CLI 变化先做[兼容性预检](references/cli-compatibility.md)。
 - 接手测试或判断是否可用时查[预发行缺口](references/pre-release-20261110.md)和[验收矩阵](references/next-version-matrix.md)。原 8 个未关闭范围、182 项验收和 30 项调度规则按准确版本核实。历史双窗口细节见[旧协议](references/protocol.md)。
 
 ## 收到消息

@@ -2,6 +2,10 @@
 
 本模块是 schema 14 候选的一部分。隔离回归已执行；真实CLI升级、通信及在途切换仍须按准确执行证据分别验收，不能据此宣称新CLI已兼容。
 
+## 0.177.4 的只读范围
+
+仅为 pair_producer.METADATA_BUILDS 中固定 SHA-256 的 Windows x64 构建增加受跟踪的只读观察。可以读取线程和回合，仍须通过来源与身份检查。registered_read_only 只表示匹配本地适配。未取得可核验的工具执行回执，正式派发、审批、审核结算等操作继续受原门禁限制。队列写入成功也不能证明唤醒成功。
+
 ## 只读检查与持久登记分开
 
 `compatibility_probe(executable, *, expected_binding=None, trusted_executable=None, observer=None, previous=None, force=False, timeout=5)` 不实例化 Store、不建库或迁移，不消费消息、邀请、审批、检查点或恢复许可。它不创建模型会话、发送测试消息或修改配置。模块不打开认证文件、不采集认证响应、不记录凭据；官方元数据连接沿用原配置。

@@ -13,12 +13,12 @@ import sysconfig
 import time
 
 try:
-    from .pair_producer import file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
+    from .pair_producer import metadata_build, file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
     from .pair_transport import AppServer, canonical_path, session_uuid, command_receipt, redact_diagnostic
     from .pair_reviewer import fail, safe_evidence
     from .pair_stages import digest, encoded
 except ImportError:
-    from pair_producer import file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
+    from pair_producer import metadata_build, file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
     from pair_transport import AppServer, canonical_path, session_uuid, command_receipt, redact_diagnostic
     from pair_reviewer import fail, safe_evidence
     from pair_stages import digest, encoded
@@ -192,6 +192,8 @@ def compatibility_probe(executable, *, expected_binding=None, trusted_executable
         capabilities['queue_cli'] = {'status': 'not_verified', 'reason': 'untrusted_executable_not_run'}
     record['version'] = version
     known = version in SUPPORTED_VERSIONS
+    if metadata_build(version, identity) and capabilities['executable_origin']['status'] == 'verified':
+        capabilities['metadata_adapter'] = {'status': 'registered_read_only', 'version': version}
     capabilities['receipt_adapter'] = {
         'status': 'known_local_adapter' if known else 'not_verified',
         'format': 'strict_display_and_raw' if version in STRICT_VERSIONS else ('legacy_0_163_0' if known else None),
@@ -359,7 +361,16 @@ class CompatibilityMixin:
         if record.get('binding') != binding:
             return ['cli_compatibility_binding_changed']
         item = record.get('operations', {}).get(operation, {})
-        return [] if item.get('status') == 'preflight_ready' else item.get('reasons') or ['cli_capability_not_verified']
+        if item.get('status') != 'preflight_ready':
+            return item.get('reasons') or ['cli_capability_not_verified']
+        # 旧预检仅对当时的适配文件有效。已绑定执行仍沿用原有凭据对账。
+        try:
+            if (record.get('adapter_version') != ADAPTER_VERSION or
+                    record.get('environment', {}).get('adapter_digest') != _adapter_digest()):
+                return ['cli_adapter_changed']
+        except OSError:
+            return ['cli_adapter_unreadable']
+        return []
 
     def bind_cli_execution(self, member, session, cwd, execution_id, contract_digest, *, operation,
                            turn_id=None, task_id=None):

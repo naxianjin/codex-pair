@@ -1205,17 +1205,21 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
         pending_reviews=[]
         if self._option(db,'review_required',False):
             self._notify_integrations(db)
+            def result_pending(key):
+                return db.execute("SELECT 1 FROM messages WHERE task_id=? AND kind='result' AND "
+                                  "(process_status<>'completed' OR delivery_status IN ('unknown','failed','delivering'))",
+                                  (key,)).fetchone()
             # 只依赖已经收尾的已审阶段，不等待无关模块全部结束。
             if db.execute("SELECT 1 FROM tasks WHERE id LIKE 'pair-plan-%' AND status NOT IN ('completed','integrated')").fetchone():return
             tasks=[r[0] for r in db.execute("SELECT id FROM tasks WHERE id NOT LIKE 'pair-plan-%' AND status IN ('completed','integrated') ORDER BY id")
-                if self._stage_passed(db,r[0]) and not db.execute("SELECT 1 FROM messages WHERE task_id=? AND kind='result' AND process_status<>'completed'",(r[0],)).fetchone()]
+                if self._stage_passed(db,r[0]) and not result_pending(r[0])]
             # 未审交付只唤起协调，不成为已验收的业务依赖。
             pending_reviews=[(r['id'],r['status']) for r in db.execute(
                 "SELECT id,status FROM tasks WHERE id NOT LIKE 'pair-plan-%' AND status IN ('review_wait','needs_fix','needs_validation','handed_back') ORDER BY id")
                 if db.execute("SELECT 1 FROM deliveries WHERE task_id=?",(r['id'],)).fetchone()
                 and not self._task_obligation_satisfied(db,r['id'])
                 and not db.execute("SELECT 1 FROM task_continuations c JOIN tasks successor ON successor.id=c.successor_task WHERE c.source_task=? AND successor.status<>'cancelled'",(r['id'],)).fetchone()
-                and not db.execute("SELECT 1 FROM messages WHERE task_id=? AND kind='result' AND (process_status<>'completed' OR delivery_status IN ('unknown','failed','delivering'))",(r['id'],)).fetchone()]
+                and not result_pending(r['id'])]
         else:
             if db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('completed','integrated') LIMIT 1").fetchone():return
             if db.execute("SELECT 1 FROM messages WHERE kind='result' AND (process_status<>'completed' OR delivery_status IN ('unknown','failed')) LIMIT 1").fetchone():return
@@ -1435,6 +1439,9 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             payload['read_delivery_argv_template']=common+['read-delivery']+binding+['--delivery','<delivery_id>']
             payload['ack_delivery_argv_template']=common+['ack-delivery']+binding+['--delivery','<delivery_id>','--digest','<digest>']
             payload['instructions']+=' 必须逐条 read-delivery 分页读至 next_offset=null，再用对应 digest 执行 ack-delivery；结果消息只阅读和收尾，不重新执行原任务。'
+        if task and message['kind']=='task' and task['body'] and (
+                message['body']==task['body'] or message['body'].startswith(task['body']+'\n前置交付（')):
+            payload['task'].pop('body',None)
         if message['kind']=='result':payload['task']={'id':task['id'],'status':task['status']} if task else None
         payload['checkpoint_check_argv']=common+['check-checkpoint']+binding
         kind=message['kind']

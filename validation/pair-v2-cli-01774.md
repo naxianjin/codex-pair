@@ -33,6 +33,12 @@ python -I -B validation/check_cli_contract.py "$out/standard" "$out/experimental
 
 独立进程请求 runtime_metadata 被适配器以 Original runtime metadata requires shared read-only connection 拒绝，未连接真实共享服务。queue --help 说明 --resume 失败仍可成功退出。当前 QueueTransport 只提交 queue，未传 --resume。两种方式都不能仅凭退出码确认开工。
 
+## 2026-12-15 只读适配复核
+
+开发分支以版本号和上文原生程序的 SHA-256 共同限定只读观察。用空白临时主目录、本机固定响应和单进程隔离会话验证。程序身份、线程读取和回合列表均符合预期。观察进程拒绝 `turn/start`。单独执行 `queue` 时未加 `--resume`，程序返回队列号，列表可读。上述检查没有使用真实账号，也没有验证原窗口唤醒。
+
+临时会话请求执行 `Write-Output` 和 `Get-Location`，策略均返回 `rejected: blocked by policy`。未取得实际工具执行回执，`tool_fields` 仍为 `not_verified`。该构建不在正式回执适配列表中。预检通过后若适配文件发生变化，新操作也须重新预检。历史执行继续按原记录对账。
+
 ## 待验收
 
 使用用户指定的两个不同账号原 CLI，在隔离项目验证原绑定、身份、空闲与忙碌投递、队列号到真实回合的对应、领取、分页确认、工具终态、双向接续及重启对账。原会话查询失败时保留未知，不重发。另行取得准确版本审核回执和共享执行器证据，确认运行时限制后再评估适配器注册。既有 182 项、30 项调度规则和预发行八个范围保持原状态。

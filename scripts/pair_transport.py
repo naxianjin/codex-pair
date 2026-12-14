@@ -375,7 +375,7 @@ class AppServer:
         executable_argv = codex_command(executable)
         if track_producer and backend!='managed':raise TransportError('Producer tracking requires owned process / 仅跟踪本控制器拥有的进程')
         env = self._process_environment(codex_home)
-        launch = prepare_launch(executable_argv, env=env) if track_producer else None
+        launch = prepare_launch(executable_argv, env=env, metadata_only=metadata_only) if track_producer else None
         argv = executable_argv + ['app-server']
         if config_overrides:
             if backend != 'managed' or not isinstance(config_overrides, dict):
@@ -496,7 +496,8 @@ class AppServer:
         if getattr(self,'runtime_metadata',False):allowed+=('thread/backgroundTerminals/list',)
         if getattr(self,'metadata_only',False) and method not in allowed:
             grant=getattr(self,'_quota_interrupt',None)
-            if method!='turn/interrupt' or grant is None or params!=grant:
+            if (method!='turn/interrupt' or grant is None or params!=grant
+                    or (getattr(self,'producer_launch',None) or {}).get('metadata_only')):
                 raise TransportError('Metadata-only observer / 只读观察进程拒绝非元数据 RPC')
             with self._condition:
                 if self._quota_interrupt!=grant:

@@ -90,7 +90,10 @@ def register(command, actor):
     cmd.add_argument('--cli-path')
     for name in ('doctor', 'diagnose-blockers'):
         cmd = command(name, '严格只读阻塞快照，不刷新、迁移、写审计或启动模型')
-        cmd.add_argument('--task', help='聚焦任务及其依赖，历史项另列')
+        group = cmd.add_mutually_exclusive_group()
+        group.add_argument('--task', help='聚焦任务及其依赖，历史项另列')
+        if name == 'doctor':
+            group.add_argument('--overview', action='store_true', help='只读全队概览')
     for name in COMMANDS:
         cmd = command(name, '下一版控制与恢复：'+name)
         actor(cmd)

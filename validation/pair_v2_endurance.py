@@ -1,5 +1,9 @@
 """P4 离线重复运行检查。仓库根目录执行 python -B -m validation.pair_v2_endurance -v。"""
 import json
+import os
+import random
+from scripts.pair_transport import DeliveryUnknown
+from scripts.pair_balance import choose, plan_work
 import unittest
 
 from scripts.pair_core import Daemon, PairError, Store
@@ -60,10 +64,37 @@ class AlternatingDeliveryTests(unittest.TestCase):
         self.assertEqual(balance['observed_tokens'], {'A': 4000, 'B': 4000})
         self.assertEqual(balance['shares'], {'A': .5, 'B': .5})
 
-    def test_100_alternating_deliveries_with_reopens(self):
+    def test_unknown_after_reopen_never_replays(self):
+        for n in range(30):
+            self.reopen()
+            message = self.store.send('A','B','断点 '+str(n))
+            self.transport.error = DeliveryUnknown('after write')
+            self.daemon.dispatch_one()
+            self.assertEqual(len(self.transport.calls),1)
+            self.reopen()
+            self.assertFalse(self.daemon.dispatch_one())
+            self.transport.observation = dict(turn_id='found-'+str(n),remote_status='completed')
+            self.daemon.reconcile()
+            self.assertEqual(self.store.message(message['id'])['turn_id'],'found-'+str(n))
+            self.assertFalse(self.transport.calls)
+            args = ('B', self.sessions['B'], self.directories['B'])
+            claim = self.store.claim(*args,message_id=message['id'])
+            self.store.complete(*args,message['id'],claim['claim_token'],'已核对')
+
+    def test_quota_transitions(self):
+        for i in range(500):
+            left, right, expected = [(69,50,'B'),(70,50,'A'),(71,50,'A'),(0,50,'B'),(0,0,None)][i%5]
+            quotas = {m: dict(pool=m, limit_id='local', remaining=q, reliability='fresh',
+                              windows=[dict(duration_mins=300)]) for m,q in [('A',left),('B',right)]}
+            self.assertEqual(choose(['A','B'],5,quotas,{'A':10,'B':0})[0],expected)
+            quotas['B']['reliability']='stale'
+            self.assertEqual(choose(['A','B'],5,quotas,{'A':10,'B':0})[0],'B')
+
+    def test_alternating_deliveries_with_reopens(self):
         self.reopen()
         parent = None
-        for n in range(100):
+        rounds = 300 if os.environ.get('CODEX_PAIR_LONG_RUN') == '1' else 100
+        for n in range(rounds):
             task = 'step-' + str(n)
             owner, peer = ('A', 'B') if n % 2 else ('B', 'A')
             self.store.assign(task, '阶段 ' + str(n), owner, ['src/'], report_to=peer,
@@ -95,12 +126,38 @@ class AlternatingDeliveryTests(unittest.TestCase):
             self.assertFalse(self.daemon.dispatch_one())
             parent = task
         with self.store.transaction() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE status='completed'").fetchone()[0], 100)
-            self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 200)
-            self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE process_status='completed' AND remote_status='completed' AND attempts=1").fetchone()[0], 200)
-            self.assertEqual(db.execute('SELECT count(*) FROM record_acks').fetchone()[0], 100)
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE status='completed'").fetchone()[0], rounds)
+            self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 2*rounds)
+            self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE process_status='completed' AND remote_status='completed' AND attempts=1").fetchone()[0], 2*rounds)
+            self.assertEqual(db.execute('SELECT count(*) FROM record_acks').fetchone()[0], rounds)
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+
+class PlanningTests(unittest.TestCase):
+    def test_random_graphs(self):
+        rng = random.Random(1215)
+        for _ in range(500):
+            units = {}
+            seats = rng.randint(2,4)
+            for n in range(rng.randint(1,40)):
+                key = str(n)
+                units[key] = dict(id=key, effort=rng.choice([1,2,3,5,8]),
+                                  allow=[str(rng.randrange(8))+'/'], resources=[str(rng.randrange(6))],
+                                  depends_on=[k for k in units if rng.random()<.08])
+            data = dict(seats=seats,units=list(units.values()))
+            plan = plan_work(data)
+            rng.shuffle(data['units'])
+            self.assertEqual(plan,plan_work(data))
+            done = set()
+            for batch in plan['batches']:
+                self.assertLessEqual(len(batch),seats)
+                self.assertTrue(all(set(units[k]['depends_on'])<=done for k in batch))
+                self.assertFalse(done.intersection(batch))
+                for field in ('allow','resources'):
+                    self.assertEqual(len({units[k][field][0] for k in batch}),len(batch))
+                done.update(batch)
+            self.assertEqual(done,units.keys())
 
 
 class RotatingWindowTests(unittest.TestCase):

@@ -175,8 +175,8 @@ def snapshot_from_db(db, pair_id, *, task_id=None, now=None):
                                 'member': member['id'], 'objects': items, 'owner': 'A'})
     messages = [dict(r) for r in db.execute('SELECT id,task_id,recipient,kind,delivery_status,process_status,turn_id,remote_status,updated '
                                           'FROM messages ORDER BY id') if r['task_id'] in selected or r['task_id'] is None]
-    unresolved = [m for m in messages if m['delivery_status'] in ('delivering', 'unknown') or
-                  m['delivery_status'] == 'accepted' and m['remote_status'] in (None, 'queued', 'inProgress')]
+    running = {r['id'] for r in view._running(db)}
+    unresolved = [m for m in messages if m['id'] in running]
     approvals = [dict(r) for r in db.execute("SELECT id,task_id,member,status FROM approval_requests WHERE status IN ('pending','allowed','granted','unknown') ORDER BY id")]
     checkpoints = [dict(r) for r in db.execute("SELECT member,generation,digest,status,updated FROM checkpoints WHERE status NOT IN ('consumed','transferred') ORDER BY member")]
     resources = [dict(r) for r in db.execute('SELECT resource,task_id,owner,created FROM resource_locks ORDER BY resource')]
@@ -211,7 +211,42 @@ def snapshot_from_db(db, pair_id, *, task_id=None, now=None):
                 next_action='逐项核对原因及原记录；实际变更前重新读取', wake_on='有效状态事件或明确用户指令')
 
 
-def diagnose(state_root, pair_id, *, task_id=None):
+def overview_from_snapshot(db, state):
+    from collections import Counter
+    try:from .pair_balance import summary
+    except ImportError:from pair_balance import summary
+    balance = summary(db) if state['schema'] >= 14 else {}
+    rows = []
+    for member in state['members']:
+        key = member['id']
+        quota = state['quotas'].get(key,{})
+        rows.append(dict(member, remaining=quota.get('remaining'), reliability=quota.get('reliability'),
+                         observed_tokens=balance.get('observed_tokens',{}).get(key),
+                         load=balance.get('loads',{}).get(key),
+                         active=[t['id'] for t in state['tasks'] if t['assignee']==key and t['status']=='active']))
+    return dict(pair=state['pair'], read_only=True, runtime_observed=False, members=rows,
+                tasks=dict(Counter(t['status'] for t in state['tasks'])),
+                stages=dict(Counter(s['status'] for s in state['stages'])),
+                approvals=len(state['approvals']), unresolved=len(state['unresolved_executions']),
+                blockers=sorted({r['code'] for r in state['reasons']}), snapshot=state['id'])
+
+
+def render_overview(data):
+    pair = data['pair']
+    lines = [f"{pair['id']}  {pair['status']}  只读快照，未探测实时连接",
+             "成员  记录在线  已核验  额度剩余  观测 token  负载  活动任务"]
+    for row in data['members']:
+        quota = f"{row['remaining']}%" if row['reliability']=='fresh' and row['remaining'] is not None else '未知'
+        load = '-' if row['load'] is None else f"{row['load']:.2f}"
+        tokens = '-' if row['observed_tokens'] is None else row['observed_tokens']
+        lines.append(f"{row['id']}     {bool(row['online'])}     {bool(row['verified'])}     {quota}     {tokens}     {load}  {','.join(row['active']) or '-'}")
+    for label,key in [('任务','tasks'),('阶段','stages')]:
+        lines.append(label+'  '+('  '.join(f'{k}={v}' for k,v in data[key].items()) or '无'))
+    lines.append(f"待核对执行 {data['unresolved']}  未结审批 {data['approvals']}  阻塞项 "+(', '.join(data['blockers']) or '无'))
+    return '\n'.join(lines)
+
+
+def diagnose(state_root, pair_id, *, task_id=None, overview=False):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', pair_id):
         raise ValueError('Invalid pair identifier / 协作ID无效')
     path = Path(state_root).absolute() / pair_id / 'state.sqlite3'
@@ -224,7 +259,8 @@ def diagnose(state_root, pair_id, *, task_id=None):
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             try:
-                return snapshot_from_db(db, pair_id, task_id=task_id)
+                state = snapshot_from_db(db, pair_id, task_id=task_id)
+                return overview_from_snapshot(db,state) if overview else state
             finally:
                 db.rollback()
 
