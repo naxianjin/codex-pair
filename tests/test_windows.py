@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import pair, pair_git, pair_windows
 from scripts.pair_core import Daemon, MIGRATION_2, SCHEMA, PairError, Store, member_workspace
@@ -509,6 +509,40 @@ class WindowTests(unittest.TestCase):
             self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='old_history'").fetchone()[0],1)
         self.assertEqual(len(list(directory.glob('schema-v3-*.backup.sqlite3'))),1)
+
+    def test_bridge_rejects_stale_manifest_without_spawning(self):
+        import shutil
+        from scripts.install_skill import package_manifest
+        from scripts.pair_runtime_apply import selected_entry
+        started=self.start()
+        store=Store(started['pair'],state_root=started['state_root'])
+        source=Path(pair.__file__).resolve().parent.parent
+        copy=self.root/'copy'
+        for name in package_manifest(source):
+            dest=copy/name
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source/name,dest)
+        entry=copy/'scripts/pair.py'
+        self.assertEqual(selected_entry(store,entry),entry)
+        with (copy/'scripts/pair_compatibility.py').open('ab') as stream:
+            stream.write(b'\n# changed\n')
+        self.bridge_patch.stop()
+        with patch.object(pair,'__file__',str(entry)),patch.object(pair_windows,'subprocess',wraps=subprocess) as proc:
+            proc.Popen=Mock()
+            with self.assertRaisesRegex(PairError,'Bridge package invalid.*pair_compatibility'):
+                pair_windows.bridge(store,pair)
+            proc.Popen.assert_not_called()
+
+    def test_bridge_exit_reports_both_logs_and_code(self):
+        started=self.start()
+        store=Store(started['pair'],state_root=started['state_root'])
+        self.bridge_patch.stop()
+        with patch.object(pair_windows,'subprocess',wraps=subprocess) as proc,patch.object(pair_windows,'_children',[]):
+            proc.Popen=Mock()
+            proc.Popen.return_value.poll.return_value=23
+            with self.assertRaisesRegex(PairError,r'Bridge exited.*23.*bridge.stdout.log.*bridge.stderr.log'):
+                pair_windows.bridge(store,pair)
+            self.assertEqual(proc.Popen.call_count,1)
 
     def test_bridge_survives_launcher_exit_and_is_idempotent(self):
         started=self.start();script=str(Path(pair.__file__).resolve())

@@ -183,8 +183,10 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
         _children.append(process)
         deadline=time.monotonic()+5
         while time.monotonic()<deadline:
-            if process.poll() is not None:
-                raise PairError('Bridge exited / 消息桥启动后退出，请检查 '+str(stderr_path))
+            code=process.poll()
+            if code is not None:
+                raise PairError(f'Bridge exited / 消息桥启动后退出，退出码 {code}，'
+                                f'结构化错误见 {stdout_path}，标准错误见 {stderr_path}')
             if store.status(probe_timeout=.2)['runtime']['probe_confirmed']:
                 return {'running':True,'pid':process.pid,'reused':False,'stdout':str(stdout_path),'stderr':str(stderr_path)}
         raise PairError('Bridge startup unconfirmed / 消息桥存活尚未确认，保留进程与日志，禁止重复启动')

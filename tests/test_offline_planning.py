@@ -92,10 +92,17 @@ class LocalTests(unittest.TestCase):
         with patch.object(pair_producer.subprocess,'run',return_value=response):
             with self.assertRaises(ValueError):
                 pair_producer.prepare_launch([str(exe)],metadata_only=True)
-            with patch.dict(pair_producer.METADATA_BUILDS,{version:pair_producer.file_identity(exe)['sha256']}):
+            with patch.dict(pair_producer.PINNED_BUILDS,{version:pair_producer.file_identity(exe)['sha256']}):
                 launch=pair_producer.prepare_launch([str(exe)],metadata_only=True)
+                execution=pair_producer.prepare_launch([str(exe)])
+                self.assertNotIn('metadata_only',execution)
+                record=dict(binding={'turn':'test'},launch=launch,finished=True)
                 with self.assertRaises(ValueError):
-                    pair_producer.prepare_launch([str(exe)])
+                    pair_producer.producer_context(record,record['binding'],live=False)
+                record['launch']=execution
+                self.assertTrue(pair_producer.strict_version(pair_producer.producer_context(record,record['binding'],live=False)))
+            with self.assertRaises(ValueError):
+                pair_producer.producer_context(record,record['binding'],live=False)
         observer=object.__new__(pair_transport.AppServer)
         observer.metadata_only=True
         observer.producer_launch=launch

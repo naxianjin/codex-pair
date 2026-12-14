@@ -1,0 +1,31 @@
+{
+  "provenance": {
+    "cli_version": "0.177.4",
+    "sha256": "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b",
+    "formal": false,
+    "sanitization": "Only matching fields retained. Shell installation path and working directory replaced after comparison."
+  },
+  "api": {
+    "id": "call_pair",
+    "type": "commandExecution",
+    "command": "\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -NoProfile -Command Get-Location",
+    "cwd": "C:\\fixture",
+    "source": "unifiedExecStartup",
+    "status": "completed",
+    "exitCode": 0
+  },
+  "raw": {
+    "id": "call_pair",
+    "type": "CommandExecution",
+    "command": [
+      "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      "-NoProfile",
+      "-Command",
+      "Get-Location"
+    ],
+    "cwd": "file:///C:/fixture",
+    "source": "unified_exec_startup",
+    "status": "completed",
+    "exit_code": 0
+  }
+}

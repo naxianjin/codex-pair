@@ -86,7 +86,17 @@ def verify_cli(store,executable):
 
 def selected_entry(store,default):
     selection=store.setting(SELECTION)
-    if not selection:return Path(default).resolve()
+    if not selection:
+        entry=Path(default).resolve()
+        # 默认入口也要在创建进程前核对发行清单。子进程加载时仍需再次核对。
+        root=entry.parent.parent
+        try:
+            manifest=package_manifest(root)
+        except (OSError,ValueError) as exc:
+            fail('Bridge package invalid / 消息桥启动前清单校验失败，未创建进程。'+str(exc))
+        if entry.relative_to(root).as_posix() not in manifest:
+            fail('Bridge entry missing / 消息桥入口未登记在发行清单中')
+        return entry
     root=Path(selection['root'])
     if digest(package_manifest(root))!=selection['manifest_digest']:fail('Selected runtime changed / 固定运行副本变化，保留切换门禁')
     with store.transaction() as db:

@@ -13,12 +13,12 @@ import sysconfig
 import time
 
 try:
-    from .pair_producer import metadata_build, file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
+    from .pair_producer import supported_build, file_identity, verify_launch
     from .pair_transport import AppServer, canonical_path, session_uuid, command_receipt, redact_diagnostic
     from .pair_reviewer import fail, safe_evidence
     from .pair_stages import digest, encoded
 except ImportError:
-    from pair_producer import metadata_build, file_identity, verify_launch, SUPPORTED_VERSIONS, STRICT_VERSIONS
+    from pair_producer import supported_build, file_identity, verify_launch
     from pair_transport import AppServer, canonical_path, session_uuid, command_receipt, redact_diagnostic
     from pair_reviewer import fail, safe_evidence
     from pair_stages import digest, encoded
@@ -191,12 +191,10 @@ def compatibility_probe(executable, *, expected_binding=None, trusted_executable
         capabilities['app_server_cli'] = {'status': 'not_verified', 'reason': 'untrusted_executable_not_run'}
         capabilities['queue_cli'] = {'status': 'not_verified', 'reason': 'untrusted_executable_not_run'}
     record['version'] = version
-    known = version in SUPPORTED_VERSIONS
-    if metadata_build(version, identity) and capabilities['executable_origin']['status'] == 'verified':
-        capabilities['metadata_adapter'] = {'status': 'registered_read_only', 'version': version}
+    known = supported_build(version, identity)
     capabilities['receipt_adapter'] = {
         'status': 'known_local_adapter' if known else 'not_verified',
-        'format': 'strict_display_and_raw' if version in STRICT_VERSIONS else ('legacy_0_163_0' if known else None),
+        'format': ('legacy_0_163_0' if version == '0.163.0' else 'strict_display_and_raw') if known else None,
         'actual_receipt_validated': False,
     }
     if not known:

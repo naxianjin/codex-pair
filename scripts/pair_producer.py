@@ -23,7 +23,7 @@ class VerifiedProducer:
 
 
 def strict_version(value):
-    return isinstance(value, VerifiedProducer) and value.version in STRICT_VERSIONS
+    return isinstance(value, VerifiedProducer) and (value.version in STRICT_VERSIONS or value.version in PINNED_BUILDS)
 
 
 def rust_shlex_join(argv):
@@ -112,12 +112,21 @@ def process_identity(pid):
     finally: kernel.CloseHandle(handle)
 
 
-# 仅允许已核验的 Windows 构建读取元数据，不授予命令回执解析能力。
-METADATA_BUILDS = {'0.177.4': 'a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b'}
+# 同版本的其他原生文件不能借用已核对的 Windows x64 双来源回执格式。
+PINNED_BUILDS = {'0.177.4': 'a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b'}
 
 
-def metadata_build(version, identity):
-    return version in METADATA_BUILDS and identity and identity.get('sha256') == METADATA_BUILDS[version]
+def supported_build(version, identity):
+    if version in SUPPORTED_VERSIONS:
+        return True
+    return (isinstance(version,str) and version in PINNED_BUILDS and isinstance(identity,dict)
+            and identity.get('sha256') == PINNED_BUILDS[version])
+
+
+def _check_producer_build(launch):
+    if (not isinstance(launch,dict) or launch.get('metadata_only')
+            or not supported_build(launch.get('version'), launch.get('file'))):
+        raise ValueError('Unknown producer version or read-only build')
 
 
 def prepare_launch(argv, *, env=None, metadata_only=False):
@@ -128,11 +137,11 @@ def prepare_launch(argv, *, env=None, metadata_only=False):
                             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     match = re.fullmatch(r'codex-cli ([^\s]+)\s*',result.stdout)
     if (result.returncode or not match or
-            (match[1] not in SUPPORTED_VERSIONS and not (metadata_only is True and metadata_build(match[1], before)))
+            not supported_build(match[1], before)
             or file_identity(before['path']) != before):
         raise ValueError('Unsupported or changed producer build')
     launch = {'file':before,'version':match[1]}
-    if match[1] not in SUPPORTED_VERSIONS:
+    if metadata_only and match[1] in PINNED_BUILDS:
         launch['metadata_only'] = True
     return launch
 
@@ -158,6 +167,7 @@ def execution_binding(store, runtime, stage):
 
 
 def record_producer(store, stage_id, state, launch, *, finished=False):
+    _check_producer_build(launch)
     verify_launch(launch)
     with store.transaction() as db:
         runtime = store._reviewer_row(db)
@@ -191,11 +201,11 @@ def producer_context(record, expected, *, live=True):
     if (any(type(record['binding'][k]) is not type(v) for k,v in expected.items())
             or not expected.get('turn') or type(record['finished']) is not bool): raise ValueError('Unbound producer turn')
     launch = record['launch']
-    if launch.get('version') not in SUPPORTED_VERSIONS: raise ValueError('Unknown producer version')
+    _check_producer_build(launch)
     if live: verify_launch(launch)
     elif not record['finished']: raise ValueError('Producer has no final verification')
     digest = hashlib.sha256(json.dumps(record,sort_keys=True).encode()).hexdigest()
-    return VerifiedProducer(launch['version'],expected,digest) if launch['version'] in STRICT_VERSIONS else '0.163.0'
+    return VerifiedProducer(launch['version'],expected,digest) if launch['version'] != '0.163.0' else '0.163.0'
 
 
 def stored_context(store, db, runtime, stage, *, live=True):
