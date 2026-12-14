@@ -80,7 +80,7 @@ class FinishStageTests(unittest.TestCase):
         self.assertTrue(self.finish()['submitted'])
         self.assertEqual(self.counts(),(1,1,1))
 
-    def test_capacity_preserves_delivery_and_pins_request(self):
+    def defer_submission(self):
         # 用两个已经送审的固定阶段占满真实队列。
         for key in ('one','two'):
             self.store.assign(key,'旧阶段','B',[key+'.py'],required_checks=[{'name':'unit','command':'unit'}])
@@ -94,8 +94,42 @@ class FinishStageTests(unittest.TestCase):
         with self.assertRaises(PairError):self.finish(checks=[{'name':'替换'}])
         with self.store.transaction() as db:
             db.execute("UPDATE review_stages SET status='passed' WHERE task_id='one'")
+
+    def test_capacity_preserves_delivery_and_pins_request(self):
+        self.defer_submission()
         self.assertTrue(self.finish()['submitted'])
         self.assertEqual(self.counts(),(1,3,1))
+
+    def test_reopened_queue_cannot_replace_deferred_material_via_submit(self):
+        self.defer_submission()
+        self.store=Store('integration',home=self.home,state_root=self.state_root)
+        with self.assertRaisesRegex(PairError,'Deferred stage changed'):
+            self.submit(checks=[{'name':'替换'}])
+        self.assertEqual(self.counts(),(1,2,1))
+        stage=self.submit()
+        receipt=self.finish()
+        self.assertTrue(receipt['duplicate'])
+        self.assertEqual(receipt['stage'],stage['id'])
+        self.assertEqual(self.counts(),(1,3,1))
+
+    def test_paused_queue_cannot_submit_deferred_stage(self):
+        self.defer_submission()
+        self.store.control('paused')
+        with self.assertRaisesRegex(PairError,'Recovery control gate'):self.submit()
+        self.assertEqual(self.counts(),(1,2,1))
+
+    def test_deferred_submit_rechecks_pause_after_artifact_validation(self):
+        from scripts import pair_commands
+        self.defer_submission()
+        prepare=pair_commands.prepare_artifact
+        def pause(*args):
+            artifact=prepare(*args)
+            self.store.control('paused')
+            return artifact
+        with patch.object(pair_commands,'prepare_artifact',side_effect=pause):
+            with self.assertRaisesRegex(PairError,'Recovery control gate'):self.submit()
+        self.assertEqual(self.counts(),(1,2,1))
+        self.assertEqual(self.store.task('module')['status'],'review_wait')
 
     def test_envelope_exposes_finish_only_for_reviewed_business(self):
         msg=self.store.message(self.message)
@@ -130,16 +164,20 @@ class FinishStageTests(unittest.TestCase):
         with self.assertRaises(PairError):self.finish()
         self.assertEqual(self.counts(),(0,0,0))
 
-    def test_legacy_submit_command_keeps_original_stage_contract(self):
-        self.store.complete(*self.actor,self.message,self.token,self.request['result'],commits=[self.head])
+    def submit(self,**changes):
         fields=('task','artifact','contributors','checks','payload')
         data={k:self.request[k] for k in fields}
+        data.update(changes)
         args=self.arguments('submit-stage','--member','B','--session',self.actor[1],
                             '--worktree',self.actor[2],'--input-stdin')
         with patch.dict(os.environ,{'CODEX_THREAD_ID':self.actor[1]}),patch('scripts.pair.AppServer'),\
                 patch('scripts.pair.Path.cwd',return_value=Path(self.actor[2])),\
                 patch('sys.stdin',io.StringIO(json.dumps(data))):
-            stage=pair.execute(args)
+            return pair.execute(args)
+
+    def test_legacy_submit_command_keeps_original_stage_contract(self):
+        self.store.complete(*self.actor,self.message,self.token,self.request['result'],commits=[self.head])
+        stage=self.submit()
         self.assertEqual(stage['status'],'pending')
         self.assertEqual(json.loads(stage['artifact'])['head'],self.head)
         self.assertEqual(self.counts(),(1,1,1))

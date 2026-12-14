@@ -11,6 +11,15 @@ import sys
 import time
 import uuid
 
+# 直接以 -I / -P 启动时，限定包内相对导入，不把工作目录加入 sys.path。
+if __name__=='__main__' and not __package__ and (sys.flags.isolated or getattr(sys.flags,'safe_path',False)):
+    from importlib.machinery import ModuleSpec
+    from importlib.util import module_from_spec
+    __package__='_codex_pair_cli'
+    spec=ModuleSpec(__package__,loader=None,is_package=True)
+    spec.submodule_search_locations.append(str(Path(__file__).resolve().parent))
+    sys.modules[__package__]=module_from_spec(spec)
+
 try:
     from .pair_json import read_json
     from .pair_core import Daemon, FileLock, PairError, Store, dumps, effective_home, member_workspace
@@ -687,7 +696,9 @@ def execute(args):
             except ImportError:from pair_next_commands import validate_checks
             validate_checks(checks)
         if store.setting('review_required'):
-            window=__import__('importlib').import_module('scripts.pair_windows' if __package__ else 'pair_windows').current_window(executable)
+            try:from .pair_windows import current_window
+            except ImportError:from pair_windows import current_window
+            window=current_window(executable)
             with store.transaction() as db:store._a_actor(db,'A',window['session_uuid'],window['cwd'])
         members=store.visible_members() if args.to=='auto' else [store.member(args.to)]
         for member in members:worktree_proof(store,member['id'],member_workspace(member))

@@ -120,7 +120,30 @@ class StageMixin:
             self._put(db,key,{'fingerprint':fingerprint,'receipt':receipt})
             return receipt
 
-    def submit_stage(self,member,session,cwd,task_id,artifact,contributors,checks,payload,*,priority=0,_db=None):
+    def _deferred_finish(self,db,member,task_id,request):
+        """兼容未保存领取令牌的旧送审入口，只允许补齐同一份已交付的材料。"""
+        rows=db.execute("""SELECT m.*,s.value AS saved FROM messages m
+            JOIN pair_settings s ON s.key='finish_stage:'||m.id
+            WHERE m.kind='task' AND m.task_id=? AND json_extract(s.value,'$.receipt.submitted')=0
+            LIMIT 2""",(task_id,)).fetchall()
+        if not rows:return None
+        msg=rows[0]
+        if (len(rows)!=1 or msg['recipient']!=member or not self._message_current(db,msg)
+                or msg['process_status']!='completed' or msg['delivery_status'] in ('unknown','failed','delivering')):
+            fail('Deferred claim changed / 原交付绑定或投递状态不符，先对账')
+        self._require_recovery_open(db,member=member,task_id=task_id)
+        task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+        if (not request or task['assignee']!=member or task['status']!='review_wait'
+                or set(request)-{'priority'}!={'task','artifact','contributors','checks','payload'}
+                or db.execute('SELECT 1 FROM review_stages WHERE task_id=?',(task_id,)).fetchone()):
+            fail('Deferred stage changed / 原阶段已变化，请核对已保存的交付')
+        saved=json.loads(msg['saved'])
+        material=dict(request,message=msg['id'],result=task['result'],requirements_version=task['requirements_version'])
+        if digest(material)!=saved['fingerprint']:
+            fail('Deferred stage changed / 补送审必须与原交付材料完全一致')
+        return 'finish_stage:'+msg['id'],saved
+
+    def submit_stage(self,member,session,cwd,task_id,artifact,contributors,checks,payload,*,priority=0,_db=None,_request=None):
         if not isinstance(artifact,dict) or artifact.get('kind') not in ('commit','snapshot'): fail('Fixed artifact required / 必须固定提交或快照')
         if artifact['kind']=='commit' and (not isinstance(artifact.get('head'),str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',artifact['head'])): fail('Full SHA required / 要求完整候选SHA')
         if artifact['kind']=='snapshot' and not artifact.get('manifest'): fail('Snapshot manifest required / 非提交成果必须固定快照清单')
@@ -133,6 +156,7 @@ class StageMixin:
             actor=self._binding(db,member,session,cwd)
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
             if not task or task['assignee']!=member or task['task_kind'] in ('planning','coordination'): fail('Owned business stage required / 只对本人业务阶段送审，不递归审核回执')
+            deferred=self._deferred_finish(db,member,task_id,_request) if _db is None else None
             if task['status'] not in ('delivered','completed','review_wait','needs_fix','needs_validation'): fail('Stage not delivered / 先完成固定版本阶段交付')
             identity=json.loads(actor['proof'])
             if identity.get('modelProvider') and not any(c.get('member')==member and c.get('provider')==identity.get('modelProvider') and c.get('model')==identity.get('model') for c in contributors):fail('Actor provenance missing / 贡献来源必须包含本人实际模型和提供方')
@@ -182,6 +206,10 @@ class StageMixin:
             db.execute('INSERT INTO deliveries VALUES(?,?,?,?,?,?)',('stage:'+key,task_id,body,encoded(commits),digest([body,encoded(commits)]),now))
             db.execute('DELETE FROM resource_locks WHERE task_id=?',(task_id,))
             self.event(db,'stage_submitted',stage=key,task=task_id,digest=fingerprint,actor=actor['session_uuid'])
+            if deferred:
+                receipt_key,saved=deferred
+                saved['receipt'].update(submitted=True,stage=key,digest=fingerprint,delivery_reused=True,next='await_review')
+                self._put(db,receipt_key,saved)
             self._put(db,'review_queued_at:'+key,self._option(db,'review_selection_count',0))
             return dict(db.execute('SELECT * FROM review_stages WHERE id=?',(key,)).fetchone())
 

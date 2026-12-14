@@ -1,5 +1,6 @@
 from pathlib import Path
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -10,12 +11,34 @@ import zipfile
 
 from scripts.install_skill import install_skill, package_manifest
 from scripts.package_skill import build_package, RUNTIME_ROOTS
+from scripts.pair_core import Store
 
 
 SOURCE=Path(__file__).resolve().parents[1]
 
 
 class PackageTests(unittest.TestCase):
+    def test_isolated_script_ignores_working_directory_and_pythonpath(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cwd=Path(temporary)
+            for name in ('pair_json','pair_core','pair_commands','pair_windows','scripts'):
+                (cwd/(name+'.py')).write_text("raise RuntimeError('unexpected import')",encoding='utf-8')
+            env=dict(os.environ,PYTHONPATH=str(cwd))
+            result=subprocess.run([sys.executable,'-I','-B',str(SOURCE/'scripts/pair.py'),'finish-stage','--help'],
+                                  env=env,cwd=cwd,capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b'--input-stdin',result.stdout)
+            home=cwd/'home';home.mkdir()
+            project=cwd/'project';project.mkdir()
+            store=Store.initialize('isolated',str(project),'a'*40,home=home)
+            before=store.path.read_bytes()
+            result=subprocess.run([sys.executable,'-I','-B',str(SOURCE/'scripts/pair.py'),'doctor',
+                                   '--pair',store.pair_id,'--state-root',str(store.state_root),'--json'],
+                                  env=dict(env,CODEX_HOME=str(home)),cwd=cwd,capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(json.loads(result.stdout)['result']['read_only'])
+            self.assertEqual(before,store.path.read_bytes())
+
     def test_downloadable_skill_has_single_root_and_no_local_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);source=root/'source';source.mkdir()
@@ -63,6 +86,11 @@ class PackageTests(unittest.TestCase):
                                        cwd=cwd,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30)
             self.assertEqual(help_result.returncode,0,help_result.stderr)
             self.assertIn('usage:',help_result.stdout.lower())
+            for command,flag in [('finish-stage',b'--input-stdin'),('integrate',b'--notice'),('doctor',b'--state-root')]:
+                result=subprocess.run([sys.executable,'-I','-B',str(installed/'scripts/pair.py'),command,'--help'],
+                                      cwd=cwd,capture_output=True,timeout=30)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertIn(flag,result.stdout)
             document=cwd/'coverage.json';document.write_text('[]',encoding='utf-8')
             checked=subprocess.run([shutil.which('node'),str(installed/'assets/audit/validate-coverage-ledger.cjs'),str(document)],
                                    cwd=cwd,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30)

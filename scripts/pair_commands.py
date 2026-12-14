@@ -176,8 +176,10 @@ def execute(store,args,cli):
     if name=='finish-stage':
         return store.finish_stage(*actor,p,lambda:prepare_artifact(store,args.member,p,cli))
     if name=='submit-stage':
+        with store.transaction() as db:
+            store._deferred_finish(db,args.member,p['task'],p)
         artifact=prepare_artifact(store,args.member,p,cli)
-        return store.submit_stage(*actor,p['task'],artifact,p['contributors'],p['checks'],p['payload'],priority=p.get('priority',0))
+        return store.submit_stage(*actor,p['task'],artifact,p['contributors'],p['checks'],p['payload'],priority=p.get('priority',0),_request=p)
     if name=='submit-integration':
         artifact=p['artifact'];workspace=artifact['workspace']
         if pair_workspace.tree_stamp(workspace)!={'head':artifact['head'],'changes':'','diff':''}:fail('Integrated tree changed / 整合候选必须固定且干净')
