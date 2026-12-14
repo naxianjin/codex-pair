@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -312,7 +313,7 @@ class FothkConsistencyTests(unittest.TestCase):
 
 class ActualGuestFothkTests(unittest.TestCase):
     def test_exact_guest_capture_remains_needs_validation(self):
-        root = Path(r'C:\Users\XOS\Downloads\system-image-review')
+        root = Path(os.environ.get('CODEX_PAIR_GUEST_FIXTURES', Path.home() / 'Downloads/system-image-review'))
         capture = root / 'fothk-investigation/guest-state-r1/capture/fothk-state.json'
         if not capture.is_file():
             self.skipTest('Exact local guest capture unavailable')
