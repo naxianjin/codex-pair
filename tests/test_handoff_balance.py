@@ -121,6 +121,91 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(daemon.dispatch_one())
         self.assertEqual(len([m for m in self.store.status()['messages'] if m['kind']=='task']),1)
 
+    def usage(self, member, turn, tokens):
+        return self.store.record_usage(member,{'threadId':self.sessions[member],'turnId':turn,
+            'tokenUsage':{'last':{'totalTokens':tokens},'total':{'totalTokens':999999}}})
+
+    def test_total_load_charges_result_and_integration_to_actual_window(self):
+        self.store.assign('work','开发','B',['code.py'],effort=3)
+        self.finish('work')
+        with self.store.transaction() as db:
+            db.execute("UPDATE messages SET turn_id=kind WHERE task_id='work'")
+        self.assertTrue(self.usage('B','task',300))
+        self.assertTrue(self.usage('A','result',100))
+        self.assertTrue(self.usage('A','result',200))
+        with self.store.transaction() as db:
+            note=self.store._send(db,'A','A','核对整合',kind='note',task_id='work',dedupe_key='integration-ready:fixture')
+            db.execute("UPDATE messages SET turn_id='merge' WHERE id=?",(note['id'],))
+        self.assertTrue(self.usage('A','merge',50))
+        balance=self.store.status()['balance']
+        self.assertEqual(balance['usage_turns'],3)
+        self.assertEqual(balance['observed_tokens'],{'A':250,'B':300})
+        self.assertEqual(balance['loads'],{'A':2.5,'B':3})
+        self.assertEqual(balance['soft_target'],{'A':.5,'B':.5})
+        self.assertEqual(self.store.assign('next','后续','auto',['next.py'])['assignee'],'A')
+
+    def test_unmeasured_work_is_not_replaced_by_other_members_result(self):
+        self.store.assign('work','开发','B',['code.py'],effort=5)
+        self.finish('work')
+        with self.store.transaction() as db:db.execute("UPDATE messages SET turn_id='read' WHERE kind='result'")
+        self.assertTrue(self.usage('A','read',100))
+        balance=self.store.status()['balance']
+        self.assertEqual(balance['estimated_effort'],{'A':0,'B':5})
+        self.assertGreater(balance['loads']['A'],0)
+        self.assertEqual(balance['loads']['B'],5)
+
+    def test_coordination_turn_requires_unique_current_binding(self):
+        msg=self.store.send('B','A','独立协调')
+        with self.store.transaction() as db:db.execute("UPDATE messages SET turn_id='msg' WHERE id=?",(msg['id'],))
+        self.assertTrue(self.usage('A','msg',90))
+        self.assertFalse(self.usage('B','msg',90))
+        self.assertFalse(self.usage('A','msg',True))
+        self.assertFalse(self.usage('A','msg',2**63))
+        second=self.store.send('B','A','另一条')
+        with self.store.transaction() as db:db.execute("UPDATE messages SET turn_id='msg' WHERE id=?",(second['id'],))
+        self.assertFalse(self.usage('A','msg',200))
+        with self.store.transaction() as db:
+            db.execute("UPDATE messages SET turn_id='old',recipient_version=0 WHERE id=?",(second['id'],))
+        self.assertFalse(self.usage('A','old',200))
+        self.assertEqual(self.store.status()['balance']['observed_tokens']['A'],90)
+
+    def test_old_round_preserves_weighted_policy_after_reopen(self):
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM pair_settings WHERE key='load_policy'")
+            db.execute('DROP TABLE workload_turns')
+        self.store=Store.initialize('test',str(self.project),'a'*40,home=self.home)
+        self.assertEqual(self.store.status()['balance']['soft_target'],{'A':.30,'others':.70})
+        self.store.assign('work','开发','B',['code.py'])
+        self.finish('work')
+        with self.store.transaction() as db:db.execute("UPDATE messages SET turn_id='read' WHERE kind='result'")
+        self.assertFalse(self.usage('A','read',100))
+
+    def test_even_effort_and_new_binding_do_not_inherit_old_charges(self):
+        for index in range(8):
+            task=self.store.assign('t'+str(index),'普通任务','auto',['a.py'],effort=1)
+            self.finish(task['id'])
+        self.assertEqual(self.store.status()['balance']['loads'],{'A':4,'B':4})
+        with self.store.transaction() as db:
+            db.execute("UPDATE messages SET turn_id='first' WHERE task_id='t0' AND kind='task'")
+        self.assertTrue(self.usage('A','first',500))
+        with self.store.transaction() as db:
+            db.execute("UPDATE members SET binding_version=binding_version+1 WHERE id='A'")
+        self.assertFalse(self.usage('A','first',700))
+        self.assertEqual(self.store.status()['balance']['loads'],{'A':0,'B':4})
+
+    def test_prior_work_does_not_displace_quota_priority(self):
+        other=self.root/'alt';other.mkdir()
+        with self.store.transaction() as db:
+            db.execute("UPDATE members SET codex_home=? WHERE id='B'",(str(other),))
+        self.store.assign('earlier','A 已完成较多工作','A',['old.py'],effort=8)
+        self.finish('earlier')
+        self.store.save_quota('A',quota(71,pool='a'))
+        self.store.save_quota('B',quota(50,pool='b'))
+        self.assertEqual(self.store.assign('hard','复杂任务','auto',['hard.py'],effort=5)['assignee'],'A')
+        self.finish('hard')
+        self.store.save_quota('A',quota(69,pool='a'))
+        self.assertEqual(self.store.assign('near','差距未达阈值','auto',['near.py'],effort=5)['assignee'],'B')
+
     def test_usage_is_turn_scoped_and_replaces_estimate(self):
         self.store.assign('one','开发','A',['src/'],effort=5)
         with self.store.transaction() as db:db.execute("UPDATE messages SET turn_id='turn' WHERE task_id='one'")

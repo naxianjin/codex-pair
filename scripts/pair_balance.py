@@ -4,7 +4,93 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import queue
 import time
+
+
+TOTAL_POLICY='equal-total-v2'
+
+
+def initialize_totals(db):
+    # 只在新协作创建时调用。旧 turn_usage 要求 task_id 非空，不能表示独立协调消息。
+    db.execute("""CREATE TABLE workload_turns(
+        thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,member TEXT NOT NULL,
+        binding_version INTEGER NOT NULL,task_id TEXT REFERENCES tasks(id),
+        kind TEXT NOT NULL,tokens INTEGER NOT NULL,PRIMARY KEY(thread_id,turn_id))""")
+    db.execute('CREATE INDEX workload_task_binding ON messages(task_id,kind,recipient,recipient_version)')
+    db.execute("INSERT INTO pair_settings VALUES('load_policy',?)",(json.dumps(TOTAL_POLICY),))
+
+
+def sample(params):
+    if not isinstance(params,dict):return None
+    thread,turn=params.get('threadId'),params.get('turnId')
+    usage=params.get('tokenUsage')
+    last=usage.get('last') if isinstance(usage,dict) else None
+    tokens=last.get('totalTokens') if isinstance(last,dict) else None
+    if (not all(isinstance(v,str) and v.strip() for v in (thread,turn))
+            or type(tokens) is not int or not 0<=tokens<2**63):return None
+    return thread,turn,tokens
+
+
+def record(db,bound,task_id,kind,reading):
+    thread,turn,tokens=reading
+    # 两个观察入口可能收到同一回合，重复采样只更新原归属的读数。
+    return bool(db.execute("""INSERT INTO workload_turns VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(thread_id,turn_id) DO UPDATE SET tokens=excluded.tokens
+        WHERE member=excluded.member AND binding_version=excluded.binding_version
+        AND task_id IS excluded.task_id AND kind=excluded.kind""",
+        (thread,turn,bound['id'],bound['binding_version'],task_id,kind,tokens)).rowcount)
+
+
+def review_sample(client,thread,turn):
+    """独占审核客户端的信号队列，仅读取当前审核回合，忽略累计值和其他会话。"""
+    signals=getattr(client,'signal_events',None)
+    if not isinstance(signals,(queue.Queue,queue.SimpleQueue)):return None
+    latest=None
+    for _ in range(2048):
+        try:event=signals.get_nowait()
+        except queue.Empty:break
+        if not isinstance(event,dict) or event.get('method')!='thread/tokenUsage/updated':continue
+        reading=sample(event.get('params'))
+        if reading and reading[:2]==(thread,turn):latest=reading
+    return latest
+
+
+def total_loads(db):
+    members={r['id']:r for r in db.execute('SELECT id,binding_version,lifecycle FROM members')}
+    observed=dict.fromkeys(members,0)
+    estimates=dict.fromkeys(members,0)
+    measured=set()
+    turns=positive=task_tokens=0
+    for row in db.execute("""SELECT w.* FROM workload_turns w JOIN members m
+            ON m.id=w.member AND m.binding_version=w.binding_version"""):
+        turns+=1
+        tokens=row['tokens']
+        if not tokens:continue
+        positive+=1
+        observed[row['member']]+=tokens
+        if row['kind']=='task':
+            task_tokens+=tokens
+            measured.add((row['member'],row['task_id']))
+    effort=0
+    # 已退出成员的旧任务不转嫁给同席位继任者。未派发的固定任务预留一次。
+    for task in db.execute("""SELECT t.id,t.assignee,t.effort,t.status FROM tasks t
+            JOIN members m ON m.id=t.assignee
+            WHERE (t.status<>'pending' OR t.assignment_mode='fixed')
+            AND (t.status='pending' OR NOT EXISTS (
+                SELECT 1 FROM messages x WHERE x.task_id=t.id AND x.kind='task' AND x.recipient=t.assignee
+                AND x.recipient_version<>m.binding_version))"""):
+        owner=task['assignee']
+        if (owner,task['id']) in measured:effort+=task['effort']
+        elif task['status']!='cancelled':estimates[owner]+=task['effort']
+    # 结果、问答和审核只增加各自负担，不替代原任务估算。
+    unit=task_tokens/effort if effort else (sum(observed.values())/positive if positive else None)
+    loads={m:estimates[m]+(observed[m]/unit if unit else 0) for m in members}
+    active=[m for m,r in members.items() if r['lifecycle']!='retired']
+    return {'load_policy':TOTAL_POLICY,'loads':loads,'observed_tokens':observed,
+            'estimated_effort':estimates,'usage_turns':turns,'tokens_per_effort':unit,
+            'calibration':'task' if effort else ('turn_fallback' if positive else 'effort_only'),
+            'soft_target':{m:1/len(active) for m in active}}
 
 
 def snapshot(payload, *, model=None, limit_id=None, account=None, now=None):
@@ -75,6 +161,19 @@ def choose(candidates, effort, quotas, loads):
 
 
 def loads(db):
+    return summary(db)['loads']
+
+
+def summary(db):
+    policy=db.execute("SELECT value FROM pair_settings WHERE key='load_policy'").fetchone()
+    if policy and json.loads(policy[0])==TOTAL_POLICY:return total_loads(db)
+    burden=legacy_loads(db)
+    share=.30 if len(burden)<=2 else (.15 if len(burden)==3 else .10)
+    return {'loads':burden,'soft_target':{'A':share,'others':1-share},
+            'usage_turns':db.execute('SELECT count(*) FROM turn_usage').fetchone()[0]}
+
+
+def legacy_loads(db):
     rows=list(db.execute('SELECT member,task_id,sum(tokens) FROM turn_usage GROUP BY member,task_id'))
     # 同一协作中有实测的任务才参与校准；未经观测的任务继续使用 effort。
     measured={task:tokens for _,task,tokens in rows}

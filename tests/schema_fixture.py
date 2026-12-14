@@ -2,6 +2,10 @@
 
 
 def remove_team_extensions(db):
+    # 新建协作专用的用量记录不属于旧版结构。
+    db.execute('DROP INDEX IF EXISTS workload_task_binding')
+    db.execute('DROP TABLE IF EXISTS workload_turns')
+    db.execute("DELETE FROM pair_settings WHERE key='load_policy'")
     # 将当前临时库还原为旧fixture时，先移除schema14的依赖表，避免重复建表假失败。
     for table in ('auxiliary_legacy_bindings','auxiliary_resources','auxiliary_contributions','auxiliary_reports',
                   'auxiliary_executions','auxiliary_tasks','auxiliary_candidates','auxiliary_audits',

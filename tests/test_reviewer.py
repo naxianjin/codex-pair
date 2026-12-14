@@ -3,6 +3,8 @@ from tests.schema_fixture import remove_team_extensions
 import concurrent.futures
 from contextlib import closing
 import json
+import queue
+from types import SimpleNamespace
 import sqlite3
 import unittest
 
@@ -34,6 +36,29 @@ class ReviewerTests(unittest.TestCase):
                                 epoch=ticket['epoch'],attempt=ticket['attempt'],proof=proof,
                                 reviewer_cwd=self.directories['A'])
         return ticket, proof
+
+    def test_review_usage_bound_to_original_reviewer_and_parent(self):
+        ticket,proof=self.ready()
+        from tests.test_stages import StageTests
+        stages=StageTests()
+        stages.store=self.store;stages.sessions=self.sessions;stages.directories=self.directories
+        stages.delivered()
+        stage=stages.submit()
+        thread=proof['id'];epoch=ticket['epoch']
+        lease=self.store.acquire_reviewer(epoch,thread,proof)
+        execution=lease['execution_id']
+        self.store.begin_review(stage['id'],epoch,thread,proof,lease['owner'],execution)
+        self.store.record_review_turn(stage['id'],epoch,execution,'review-turn')
+        client=SimpleNamespace(signal_events=queue.Queue())
+        def collect(turn):
+            client.signal_events.put({'method':'thread/tokenUsage/updated','params':{
+                'threadId':thread,'turnId':turn,'tokenUsage':{'last':{'totalTokens':400}}}})
+            return self.store.record_review_usage(client,thread,turn,execution)
+        self.assertFalse(collect('wrong-turn'))
+        self.assertTrue(collect('review-turn'))
+        self.assertTrue(collect('review-turn'))
+        self.assertEqual(self.store.status()['balance']['observed_tokens'],{'A':400,'B':0})
+        self.assertEqual(self.store.task('api')['status'],'review_wait')
 
     def test_hidden_reviewer_does_not_consume_visible_member_or_approval_role(self):
         ticket, proof = self.ready()

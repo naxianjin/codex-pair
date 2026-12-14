@@ -337,6 +337,7 @@ def begin_execution(store, member, session, cwd, execution_id, lease, *, executa
                     store._send(db, 'A', 'A', '辅助审核十分钟无可核验进展，仅核实原执行：' + execution_id,
                                 kind='blocked', dedupe_key='auxiliary-stalled:' + execution_id)
                 reminded = True
+        store.record_review_usage(client,identity['id'],turn['id'],execution_id,auxiliary=True)
         view = _snapshot(store, member, session, cwd, execution_id, lease)
         observed, version, receipts = _observe_execution(store, view, client=client)
         if observed['status'] != 'completed':

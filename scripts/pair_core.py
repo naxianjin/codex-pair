@@ -405,6 +405,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                     db.execute('INSERT INTO collaborations(id,project,base_commit,status,created) VALUES(?,?,?,?,?)',
                                (pair_id, project, base_commit, 'running', time.time()))
                     store.event(db, 'initialized', project=project, base_commit=base_commit)
+                    pair_balance.initialize_totals(db)
                     db.execute("INSERT OR REPLACE INTO pair_settings VALUES('scheduling_policy','\"quota-balanced\"')")
         return store
 
@@ -640,11 +641,13 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
         balanced=bool(policy and json.loads(policy[0])=='quota-balanced')
         legacy_scopes=not balanced or not self._option(db,'member_context_required',False)
         quotas=self._quotas(db)
-        burden=pair_balance.loads(db)
-        count=sum(self._member_eligible(db,m) for m in workspaces)
-        share=.30 if count<=2 else (.15 if count==3 else .10)
-        weights={m:(share if m=='A' else (1-share)/max(1,count-1)) for m in workspaces}
-        burden={m:v/max(.01,weights.get(m,1)) for m,v in burden.items()}
+        balance=pair_balance.summary(db)
+        burden=balance['loads']
+        if balance.get('load_policy')!=pair_balance.TOTAL_POLICY:
+            count=sum(self._member_eligible(db,m) for m in workspaces)
+            share=.30 if count<=2 else (.15 if count==3 else .10)
+            weights={m:(share if m=='A' else (1-share)/max(1,count-1)) for m in workspaces}
+            burden={m:v/max(.01,weights.get(m,1)) for m,v in burden.items()}
         for row in db.execute("SELECT * FROM tasks WHERE status='pending' ORDER BY priority DESC,created,id").fetchall():
             task=dict(row)
             if task['id'].startswith('pair-plan-') and self._option(db,'closed_scope'):continue
@@ -723,19 +726,50 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
 
     def record_usage(self, member, params):
         """只接收本协作已匹配消息的单回合用量，线程累计/账号总量不能归因。"""
-        thread,turn=params.get('threadId'),params.get('turnId')
-        usage=params.get('tokenUsage') or {}
-        last=usage.get('last') or {}
-        tokens=last.get('totalTokens')
-        if isinstance(tokens,bool) or not isinstance(tokens,int) or tokens<0:return False
+        reading=pair_balance.sample(params)
+        if not reading:return False
+        thread,turn,tokens=reading
         with self.transaction() as db:
             bound=self._member(db,member)
             if thread!=bound['session_uuid'] or not turn:return False
+            if self._option(db,'load_policy')==pair_balance.TOTAL_POLICY:
+                matches=db.execute("""SELECT task_id,kind FROM messages WHERE recipient=? AND turn_id=?
+                    AND recipient_version=? LIMIT 2""",(member,turn,bound['binding_version'])).fetchall()
+                if len(matches)!=1 or bound['lifecycle']=='retired':return False
+                return pair_balance.record(db,bound,matches[0]['task_id'],matches[0]['kind'],reading)
             matches=list(db.execute("SELECT DISTINCT m.task_id FROM messages m JOIN tasks t ON t.id=m.task_id WHERE m.recipient=? AND m.turn_id=? AND t.assignee=?",(member,turn,member)))
             if len(matches)!=1:return False
             db.execute('INSERT INTO turn_usage VALUES(?,?,?,?,?) ON CONFLICT(thread_id,turn_id) DO UPDATE SET tokens=excluded.tokens',
                 (thread,turn,member,matches[0][0],tokens))
             return True
+
+    def record_review_usage(self,client,thread,turn,execution,*,auxiliary=False):
+        """从受管执行记录反查实际配置来源，不能将审核用量记给被审代码的作者。"""
+        reading=pair_balance.review_sample(client,thread,turn)
+        if not reading:return False
+        with self.transaction() as db:
+            if self._option(db,'load_policy')!=pair_balance.TOTAL_POLICY:return False
+            if auxiliary:
+                row=db.execute("""SELECT s.task_id,e.config_binding FROM auxiliary_executions e
+                    JOIN auxiliary_sessions r ON r.id=e.reviewer_id AND r.epoch=e.epoch AND r.session_uuid=e.session_uuid
+                    JOIN auxiliary_tasks t ON t.id=e.task_id AND t.last_execution=e.id
+                    JOIN auxiliary_candidates c ON c.id=t.candidate_id AND c.candidate_digest=e.candidate_digest
+                    JOIN review_stages s ON s.id=c.stage_id
+                    WHERE e.id=? AND e.session_uuid=? AND e.turn_id=? AND e.state='running'""",
+                    (execution,thread,turn)).fetchone()
+                if not row:return False
+                source=json.loads(row['config_binding'])
+                owner=self._member(db,source['member'])
+                if (owner['session_uuid'],owner['binding_version'])!=(source['session'],source['version']):return False
+            else:
+                row=db.execute("""SELECT s.task_id,r.parent_session FROM review_stages s
+                    JOIN reviewer_runtime r ON r.epoch=s.reviewer_epoch AND r.session_uuid=s.reviewer_session
+                    AND r.execution_id=s.execution_id AND r.state='running'
+                    WHERE s.execution_id=? AND s.reviewer_session=? AND s.turn_id=? AND s.status='running'""",
+                    (execution,thread,turn)).fetchone()
+                owner=self._member(db,'A')
+                if not row or owner['session_uuid']!=row['parent_session']:return False
+            return pair_balance.record(db,owner,row['task_id'],'auxiliary' if auxiliary else 'review',reading)
 
     def _delivery(self, db, task):
         row=db.execute('SELECT * FROM deliveries WHERE id=?',('delivery:'+task['id'],)).fetchone()
@@ -1293,11 +1327,11 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             result['reviewer']=self._reviewer_status(db)
             result['team']=self._team_status(db)
             result['stages']=self._stage_status(db)
-            burden=pair_balance.loads(db)
+            summary=pair_balance.summary(db)
+            burden=summary['loads']
             total=sum(burden.values())
             result['balance']={'policy':json.loads(db.execute("SELECT value FROM pair_settings WHERE key='scheduling_policy'").fetchone()[0]),
-                'loads':burden,'shares':{m:burden[m]/total if total else None for m in burden},'soft_target':({'A':.30,'others':.70} if len(result['members'])<=2 else {'A':.15 if len(result['members'])==3 else .10,'others':.85 if len(result['members'])==3 else .90}),
-                'usage_turns':db.execute('SELECT count(*) FROM turn_usage').fetchone()[0],
+                **summary,'shares':{m:burden[m]/total if total else None for m in burden},
                 'reasons':{t['id']:t['assignment_reason'] for t in result['tasks']}}
             waiting=[]
             if result['assistance'].get('approval_hook',{} ) and result['assistance']['approval_hook'].get('status')=='installed_requires_trust':

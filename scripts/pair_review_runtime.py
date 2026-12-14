@@ -574,6 +574,7 @@ class ReviewerController:
                 except DeliveryUnknown:
                     self.store.reviewer_reminder()
             if not known:return
+            self.store.record_review_usage(self.client,state['session'],turn_id,lease['execution_id'])
             after=tree_stamp(state['cwd'])
             actual=binding_proof(self.client.read_thread(state['session']),require_provider=True)
             result=self._finish_final_turn(stage,turn,actual,files_unchanged=before==after)

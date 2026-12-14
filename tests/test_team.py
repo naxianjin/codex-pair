@@ -120,11 +120,13 @@ class TeamTests(unittest.TestCase):
     def test_maximum_four_and_idempotent_acceptance(self):
         c,invite,window=self.join(3,'C')
         self.assertEqual(c['id'],'C')
+        self.assertEqual(self.store.status()['balance']['soft_target'],dict.fromkeys('ABC',1/3))
         self.assertFalse(c['verified'])
         self.assertEqual(self.store.accept_invite(invite,window,{})['session_uuid'],c['session_uuid'])
         with self.assertRaises(PairError):self.store.accept_invite(invite,self.window(30),{})
         d,_,_=self.join(4,'D')
         self.assertEqual(d['id'],'D')
+        self.assertEqual(self.store.status()['balance']['soft_target'],dict.fromkeys('ABCD',.25))
         invitation=self.store.create_invite(*self.actor())
         with self.assertRaisesRegex(PairError,'maximum'):self.store.accept_invite(invitation,self.window(5),{})
         self.assertEqual(len(self.store.visible_members()),4)

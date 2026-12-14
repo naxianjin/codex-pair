@@ -1,5 +1,7 @@
 """辅助池隔离回归规格；本轮只编写，未执行，不代表真实CLI或Hyper-V验收。"""
 import json
+import queue
+from types import SimpleNamespace
 from pathlib import Path
 import time
 import unittest
@@ -89,6 +91,39 @@ class AuxiliaryTests(unittest.TestCase):
             self.store._save_auxiliary_report(db, execution, report, report,
                 {'errors': [], 'coverage_complete': True}, {'formal_checks_verified': True, 'fixture_only': True})
         return self.store.settle_audit(*self.actor(), candidate['id'])
+
+    def test_review_usage_charges_only_registered_execution_once(self):
+        self.queue()
+        ticket=self.reserve()
+        thread=self.start_fixture(ticket)
+        turn='unit-turn-'+str(self._index)
+        client=SimpleNamespace(signal_events=queue.Queue())
+        def collect(execution,tokens):
+            for session,tid,value in [(thread,turn,tokens),('other',turn,300),(thread,'other',999)]:
+                client.signal_events.put({'method':'thread/tokenUsage/updated','params':{
+                    'threadId':session,'turnId':tid,'tokenUsage':{'last':{'totalTokens':value}}}})
+            return self.store.record_review_usage(client,thread,turn,execution,auxiliary=True)
+        self.assertFalse(collect('unknown',800))
+        self.assertTrue(collect(ticket['execution_id'],500))
+        self.assertTrue(collect(ticket['execution_id'],600))
+        self.end_fixture(ticket)
+        self.assertFalse(collect(ticket['execution_id'],900))
+        summary=self.store.status()['balance']
+        self.assertEqual(summary['observed_tokens'],{'A':600,'B':0})
+        self.assertEqual(summary['usage_turns'],1)
+        self.assertEqual(summary['estimated_effort']['B'],3)
+
+    def test_auxiliary_usage_follows_selected_config_not_default_a(self):
+        self.queue()
+        self.store.allow_auxiliary_config(*self.actor(),'allowed-b','B','本轮已核验的第二个配置')
+        ticket=self.store.reserve_auxiliary(*self.actor(),'aux','allowed-b')
+        thread=self.start_fixture(ticket)
+        turn='unit-turn-'+str(self._index)
+        client=SimpleNamespace(signal_events=queue.Queue())
+        client.signal_events.put({'method':'thread/tokenUsage/updated','params':{
+            'threadId':thread,'turnId':turn,'tokenUsage':{'last':{'totalTokens':170}}}})
+        self.assertTrue(self.store.record_review_usage(client,thread,turn,ticket['execution_id'],auxiliary=True))
+        self.assertEqual(self.store.status()['balance']['observed_tokens'],{'A':0,'B':170})
 
     def test_capacity_ranges_and_downshift_preserve_inflight(self):
         for value in (0, 5, True):
