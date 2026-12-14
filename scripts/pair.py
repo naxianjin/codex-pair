@@ -236,7 +236,7 @@ def build_parser():
     cmd.add_argument('--source',choices=['A','B','C','D'],required=True)
     cmd.add_argument('--digest',required=True)
     body(cmd,True)
-    cmd=command('integrate','检查交付范围并按 SHA 整合；自动暂停新投递并保留冲突')
+    cmd=command('integrate','按 SHA 整合；有效待办一次成功且复核通过时自动接续，手动整合及冲突保留暂停')
     cmd.add_argument('--notice',help='已领取的整合待办消息 ID，须与当前已审交付一致')
     cmd.add_argument('--task')
     cmd.add_argument('--worktree')
@@ -381,8 +381,52 @@ def same_patch(worktree,first,second):
     return patch_id(first) is not None and patch_id(first)==patch_id(second)
 
 
-def apply_plan(store,plan,*,continuing=False):
+def check_plan_stage(store,db,plan):
+    """重启后仍校验原阶段，但不恢复本次调用临时持有的调度权限。"""
+    expected=store._option(db,'integration_stage:'+plan['id'])
+    if expected is None:return
+    stage=db.execute('SELECT id,digest FROM review_stages WHERE task_id=? ORDER BY version DESC LIMIT 1',
+                     (plan['task_id'],)).fetchone()
+    task=db.execute('SELECT status,commits_json FROM tasks WHERE id=?',(plan['task_id'],)).fetchone()
+    if (not stage or list(stage)!=expected or not store._stage_passed(db,plan['task_id'],allow_supersession=False)
+            or task['status']!='delivered' or json.loads(task['commits_json'])!=json.loads(plan['commits_json'])):
+        raise PairError('Integration candidate changed / 候选已变化，保持暂停并核对 Git 和原计划，禁止重放')
+
+
+def release_integration_pause(store,db,plan,guard,repo):
+    """仅本次待办可释放自己的临时暂停。重启和手动继续均不继承此资格。"""
+    if not guard:return 'explicit_resume_required'
+    if repo['dirty'] or repo['head']!=guard['head'] or (repo['common_dir'],repo['branch'])!=guard['receiver']:
+        return 'receiver_changed'
+    if (store._control_generation(db)!=guard['generation']
+            or store._authorization_version(db)!=guard['authorization']
+            or store._recovery_goal(db)!=guard['goal']):
+        return 'control_changed'
+    if db.execute("SELECT 1 FROM integrations WHERE id<>? AND status NOT IN ('completed','aborted')",(plan['id'],)).fetchone():
+        return 'other_integration_unfinished'
+    # 只在当前写事务内试恢复，让原准入检查按 running 核对；未通过时其他连接看不到试恢复。
+    db.execute('SAVEPOINT integration_pause')
+    try:
+        changed=db.execute("""UPDATE collaborations SET status='running',revision=revision+1
+            WHERE status='paused' AND revision=?""",(guard['revision'],)).rowcount
+        if not changed:return 'pause_changed'
+        try:
+            commits=store.require_integration_notice(db,plan['task_id'],guard['notice'],guard['window'])
+        except PairError:
+            db.execute('ROLLBACK TO integration_pause')
+            return 'notice_recheck_failed'
+        if commits!=json.loads(plan['commits_json']):
+            db.execute('ROLLBACK TO integration_pause')
+            return 'delivery_changed'
+        store.event(db,'control',state='running',reason='integration_completed',integration=plan['id'])
+        return 'integration_completed'
+    finally:
+        db.execute('RELEASE integration_pause')
+
+
+def apply_plan(store,plan,*,continuing=False,guard=None):
     worktree=plan['receiver'];commits=json.loads(plan['commits_json'])
+    with store.transaction() as db:check_plan_stage(store,db,plan)
     if continuing and plan['status'] in ('conflict','applying','failed'):
         cherry=subprocess.run(['git','-C',worktree,'rev-parse','--verify','--quiet','CHERRY_PICK_HEAD'],capture_output=True)
         if cherry.returncode==0:
@@ -404,6 +448,8 @@ def apply_plan(store,plan,*,continuing=False):
     while plan['next_index']<len(commits):
         commit=commits[plan['next_index']]
         before=pair_git.inspect_repo(worktree)['head']
+        if guard and before!=guard['head']:
+            raise PairError('Receiver HEAD changed / 接收树发生额外提交，暂停并核对原计划')
         already=subprocess.run(['git','-C',worktree,'merge-base','--is-ancestor',commit,'HEAD'],capture_output=True)
         if already.returncode==0:
             save_plan(store,plan,next_index=plan['next_index']+1,status='running');continue
@@ -415,17 +461,30 @@ def apply_plan(store,plan,*,continuing=False):
         if not result['success']:
             result.update(integration_id=plan['id'],remaining_commits=commits[plan['next_index']+1:])
             save_plan(store,plan,status='conflict',result_json=dumps(result));return result
+        if guard:
+            head=git_run(worktree,'rev-parse','HEAD')
+            parents=git_run(worktree,'rev-list','--parents','-n','1',head).split()[1:]
+            if parents!=[before] or (head!=commit and not same_patch(worktree,head,commit)):
+                raise PairError('Integration outcome ambiguous / 接收树提交与本次整合不符，禁止重放')
+            guard['head']=head
         save_plan(store,plan,next_index=plan['next_index']+1,status='running',current_commit=None)
+    repo=pair_git.inspect_repo(worktree)
     result={'success':True,'status':'completed','integration_id':plan['id'],'integrated_commits':commits,
-            'head':pair_git.inspect_repo(worktree)['head'],'receiver':worktree,'collaboration_status':'paused'}
-    save_plan(store,plan,status='completed',result_json=dumps(result))
+            'head':repo['head'],'receiver':worktree}
     with store.transaction() as db:
+        check_plan_stage(store,db,plan)
+        result['scheduling_reason']=release_integration_pause(store,db,plan,guard,repo)
+        result['collaboration_status']=db.execute('SELECT status FROM collaborations').fetchone()[0]
+        db.execute("UPDATE integrations SET status='completed',result_json=?,updated=? WHERE id=?",
+                   (dumps(result),time.time(),plan['id']))
+        store.event(db,'integration_state',integration=plan['id'],status='completed',next_index=plan['next_index'])
         db.execute("UPDATE tasks SET status='integrated',updated=? WHERE id=?",(time.time(),plan['task_id']))
         store.event(db,'task_integrated',task=plan['task_id'],integration=plan['id'],head=result['head'])
     return result
 
 
 def integrate(store,args):
+    guard=None
     notice=getattr(args,'notice',None)
     reviewed=store.setting('review_required')
     if notice is not None and (not reviewed or not notice or not args.task or args.continue_integration or args.abort or args.worktree):
@@ -437,6 +496,8 @@ def integrate(store,args):
         with store.transaction() as db:store._a_actor(db,'A',window['session_uuid'],window['cwd'])
     with FileLock(store.directory/'integration.lock',timeout=30),FileLock(store.control_lock,timeout=30):
         with store.transaction() as db:
+            if db.execute('SELECT status FROM collaborations').fetchone()[0]=='stopped':
+                raise PairError('Collaboration stopped / 已停止的协作不能通过整合重开')
             if notice:
                 expected=store.require_integration_notice(db,args.task,notice,window)
                 if args.commit and args.commit!=expected:raise PairError('Commit list differs from notice / 提交与待办不符')
@@ -446,6 +507,10 @@ def integrate(store,args):
                     (args.task,)).fetchone():
                 raise PairError('Integration notice required / 当前任务有已领取的整合待办，须指定 --notice')
             db.execute("UPDATE collaborations SET status='paused',revision=revision+1")
+            if notice:
+                guard={'notice':notice,'window':window,'generation':store._control_generation(db),
+                       'authorization':store._authorization_version(db),'goal':store._recovery_goal(db),
+                       'revision':db.execute('SELECT revision FROM collaborations').fetchone()[0]}
             store.event(db,'control',state='paused',reason='integration')
         if args.continue_integration or args.abort:
             with store.transaction() as db:
@@ -467,7 +532,7 @@ def integrate(store,args):
             return apply_plan(store,plan,continuing=True)
         if not args.task:raise PairError('--task is required / 必须选择交付任务')
         task=store.task(args.task)
-        if store.setting('review_required'):
+        if notice or store.setting('review_required'):
             stage=store.require_reviewed(task['id'])
             if notice and store.message(notice)['delivery_id']!='stage:'+stage['id']:
                 raise PairError('Stale integration notice / 审核版本已变化')
@@ -482,16 +547,26 @@ def integrate(store,args):
         proof=pair_git.check_delivery(member_workspace(source),task['base_commit'] or store.status()['pair']['base_commit'],commits,json.loads(task['allowed_paths']))
         if not proof['passed']:raise PairError('Delivery rejected / 交付校验失败: '+dumps(proof))
         target=canonical_path(args.worktree or member_workspace(store.member(store.setting('coordinator') or 'A')))
-        receiver_proof(store,target)
+        receiver=receiver_proof(store,target)
+        if notice:guard['receiver']=(receiver['common_dir'],receiver['branch'])
         with store.transaction() as db:
             existing=db.execute("SELECT * FROM integrations WHERE task_id=? AND receiver=? ORDER BY created DESC LIMIT 1",(task['id'],target)).fetchone()
-            if existing and existing['status']=='completed':return json.loads(existing['result_json'])
+            if existing and existing['status']=='completed':
+                if notice or json.loads(existing['commits_json'])!=commits:
+                    raise PairError('Existing integration differs / 已有整合记录，先核实原版本与接收树，不重复应用')
+                receipt=json.loads(existing['result_json'])
+                if receipt.get('collaboration_status')=='running':
+                    receipt.update(collaboration_status='paused',scheduling_reason='existing_integration')
+                return receipt
             if existing and existing['status']!='aborted':raise PairError('Unfinished integration exists / 已有未完成整合，请使用 --continue 或 --abort')
             now=time.time();plan={'id':str(uuid.uuid4()),'task_id':task['id'],'receiver':target,'commits_json':dumps(commits),
                 'next_index':0,'status':'running','before_head':pair_git.inspect_repo(target)['head'],'current_commit':None,'result_json':None,'created':now,'updated':now}
             db.execute('INSERT INTO integrations('+','.join(plan)+') VALUES('+','.join('?' for _ in plan)+')',list(plan.values()))
+            if notice:
+                guard['head']=plan['before_head']
+                store._put(db,'integration_stage:'+plan['id'],[stage['id'],stage['digest']])
             store.event(db,'integration_planned',integration=plan['id'],task=task['id'],commits=commits,receiver=target)
-        return apply_plan(store,plan)
+        return apply_plan(store,plan,guard=guard)
 
 
 def resolve_state_root(args, home, pair_id):

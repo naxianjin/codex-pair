@@ -72,7 +72,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result['git']['worktrees'],self.trees)
         self.assertEqual((a/'user.txt').read_text(encoding='utf-8'),'用户修改')
 
-    def test_reviewed_notice_integrates_only_current_acknowledged_commit(self):
+    def reviewed_notice(self):
         head=self.commit('B','code.py','ok=True\n')
         self.deliver(['code.py'],[head])
         self.store.setting('review_required',True)
@@ -100,6 +100,10 @@ class IntegrationTests(unittest.TestCase):
             return self.store.claim(*actor,message_id=msg['id'])
         def integrate(msg):
             return pair.execute(self.arguments('integrate','--task','delivery','--notice',msg['id']))
+        return a,actor,take,ack,approve,integrate
+
+    def test_reviewed_notice_integrates_only_current_acknowledged_commit(self):
+        a,actor,take,ack,approve,integrate=self.reviewed_notice()
         target=Path(a['cwd'])/'code.py'
         with patch('scripts.pair_windows.current_window',return_value=a),patch.dict(os.environ,{'CODEX_THREAD_ID':a['session_uuid']}),patch('scripts.pair.Path.cwd',return_value=Path(a['cwd'])):
             first=take()
@@ -121,11 +125,131 @@ class IntegrationTests(unittest.TestCase):
             self.assertFalse(target.exists())
             with self.store.transaction() as db:
                 db.execute("UPDATE messages SET delivery_status='accepted',remote_status='inProgress' WHERE id=?",(current['id'],))
-            self.assertTrue(integrate(current)['success'])
+            receipt=integrate(current)
+            self.assertTrue(receipt['success'])
             self.assertEqual(target.read_text(),'ok=True\n')
-            self.assertEqual(self.store.status()['pair']['status'],'paused')
-            self.store.complete(*actor,current['id'],current['claim_token'],'已整合，等待明确继续')
+            self.assertEqual(receipt['collaboration_status'],'running')
+            self.assertEqual(self.store.status()['pair']['status'],'running')
+            self.store.complete(*actor,current['id'],current['claim_token'],'已核对整合结果')
             self.assertEqual(self.store.task('delivery')['status'],'integrated')
+            self.store.schedule()
+            self.store.schedule()
+            plans=[t for t in self.store.status()['tasks'] if t['task_kind']=='planning']
+            self.assertEqual([t['status'] for t in plans],['active'])
+            self.assertFalse(self.store.status()['window_flow']['goal_completed'])
+            # 规划已就绪，但实际派发必须等到本通知的回合也有终态。
+            from tests.test_core import FakeTransport
+            transport=FakeTransport(self.store)
+            daemon=pair.Daemon(self.store,transport)
+            self.assertFalse(daemon.dispatch_one())
+            transport.observation={'turn_id':'notice-turn','remote_status':'completed'}
+            daemon.reconcile()
+            self.assertTrue(daemon.dispatch_one())
+            self.assertEqual(transport.calls[0][1]['task_id'],plans[0]['id'])
+            self.assertFalse(daemon.dispatch_one())
+
+    def test_user_pause_before_notice_prevents_git(self):
+        a,actor,take,ack,_,integrate=self.reviewed_notice()
+        msg=take();ack(msg['delivery_id'])
+        self.store.request_pause(*actor,reason='先暂停',idempotency_key='user-pause')
+        with patch('scripts.pair_windows.current_window',return_value=a):
+            with self.assertRaises(PairError):integrate(msg)
+        self.assertFalse((Path(a['cwd'])/'code.py').exists())
+        self.assertEqual(self.store.status()['pair']['status'],'paused')
+        self.assertFalse(self.store.status()['integrations'])
+
+    def check_pause_after_git(self,change,reason):
+        a,actor,take,ack,_,integrate=self.reviewed_notice()
+        msg=take();ack(msg['delivery_id'])
+        original=pair_git.integrate_commits
+        def after_git(worktree,commits):
+            result=original(worktree,commits)
+            with self.store.transaction() as db:change(db)
+            return result
+        with patch('scripts.pair_windows.current_window',return_value=a),patch.object(pair_git,'integrate_commits',side_effect=after_git):
+            receipt=integrate(msg)
+        self.assertEqual(receipt['scheduling_reason'],reason)
+        self.assertEqual(receipt['collaboration_status'],'paused')
+        self.store.complete(*actor,msg['id'],msg['claim_token'],'已整合，保留暂停')
+        self.store.schedule()
+        status=self.store.status()
+        self.assertEqual(status['pair']['status'],'paused')
+        self.assertEqual(json.loads(status['integrations'][0]['result_json']),receipt)
+        self.assertEqual([t['status'] for t in status['tasks']],['integrated'])
+
+    def test_new_control_generation_keeps_pair_paused(self):
+        self.check_pause_after_git(self.store._new_control_generation,'control_changed')
+
+    def test_second_pause_revision_cannot_be_released(self):
+        self.check_pause_after_git(lambda db:db.execute("UPDATE collaborations SET revision=revision+1"),'pause_changed')
+
+    def test_quota_suspension_rolls_back_tentative_resume(self):
+        self.check_pause_after_git(lambda db:self.store._put(db,'quota_state:A','saving'),'notice_recheck_failed')
+
+    def test_dirty_receiver_after_git_keeps_pause_and_files(self):
+        path=Path(self.trees['a']['path'])/'user.txt'
+        self.check_pause_after_git(lambda db:path.write_text('保留',encoding='utf-8'),'receiver_changed')
+        self.assertEqual(path.read_text(encoding='utf-8'),'保留')
+
+    def test_notice_crash_before_receipt_preserves_pause_and_reconciles_once(self):
+        a,_,take,ack,_,integrate=self.reviewed_notice()
+        msg=take();ack(msg['delivery_id'])
+        original=Store.event
+        def fail_at_receipt(db,event_type,**data):
+            if event_type=='task_integrated':raise RuntimeError('receipt interrupted')
+            return original(db,event_type,**data)
+        with patch('scripts.pair_windows.current_window',return_value=a):
+            with patch.object(Store,'event',staticmethod(fail_at_receipt)):
+                with self.assertRaisesRegex(RuntimeError,'receipt interrupted'):integrate(msg)
+            status=self.store.status()
+            self.assertEqual(status['pair']['status'],'paused')
+            self.assertEqual(status['integrations'][0]['status'],'running')
+            self.assertEqual(self.store.task('delivery')['status'],'delivered')
+            before=git(a['cwd'],'rev-parse','HEAD')
+            with patch.object(pair_git,'integrate_commits',side_effect=AssertionError('重复应用')):
+                result=pair.execute(self.arguments('integrate','--task','delivery','--continue'))
+            self.assertEqual(result['collaboration_status'],'paused')
+            self.assertEqual(result['head'],before)
+            self.assertEqual(self.store.task('delivery')['status'],'integrated')
+
+    def test_unexpected_receiver_commit_does_not_resume_or_mark_integrated(self):
+        a,_,take,ack,_,integrate=self.reviewed_notice()
+        msg=take();ack(msg['delivery_id'])
+        original=pair_git.integrate_commits
+        def concurrent_change(worktree,commits):
+            result=original(worktree,commits)
+            self.commit('A','extra.txt','保留\n')
+            return result
+        with patch('scripts.pair_windows.current_window',return_value=a),patch.object(pair_git,'integrate_commits',side_effect=concurrent_change):
+            with self.assertRaisesRegex(PairError,'Integration outcome ambiguous'):integrate(msg)
+        self.assertEqual(self.store.status()['pair']['status'],'paused')
+        self.assertEqual(self.store.task('delivery')['status'],'delivered')
+        self.assertEqual((Path(a['cwd'])/'extra.txt').read_text(encoding='utf-8'),'保留\n')
+
+    def test_changed_stage_during_git_cannot_be_accepted_on_continue(self):
+        a,_,take,ack,approve,integrate=self.reviewed_notice()
+        msg=take();ack(msg['delivery_id'])
+        original=pair_git.integrate_commits
+        def change_stage(worktree,commits):
+            result=original(worktree,commits)
+            approve('更新后的审核材料')
+            return result
+        with patch('scripts.pair_windows.current_window',return_value=a):
+            with patch.object(pair_git,'integrate_commits',side_effect=change_stage):
+                with self.assertRaisesRegex(PairError,'Integration candidate changed'):integrate(msg)
+            with self.assertRaisesRegex(PairError,'Integration candidate changed'):
+                pair.execute(self.arguments('integrate','--task','delivery','--continue'))
+        self.assertEqual(self.store.status()['pair']['status'],'paused')
+        self.assertEqual(self.store.task('delivery')['status'],'delivered')
+
+    def test_stopped_pair_cannot_be_reopened_by_integration(self):
+        head=self.commit('B','stop.txt','stop\n')
+        self.deliver(['stop.txt'],[head])
+        self.store.control('stopped')
+        with self.assertRaisesRegex(PairError,'stopped'):
+            pair.execute(self.arguments('integrate','--task','delivery'))
+        self.assertEqual(self.store.status()['pair']['status'],'stopped')
+        self.assertFalse((Path(self.trees['a']['path'])/'stop.txt').exists())
 
     def test_multi_commit_delivery_scope_and_idempotent_integration(self):
         commits=[self.commit('B','src/one.py','one=1\n'),self.commit('B','src/two.py','two=2\n')]
@@ -182,6 +306,7 @@ class IntegrationTests(unittest.TestCase):
         self.deliver(['shared.txt','tail.txt'],commits)
         result=pair.execute(self.arguments('integrate','--task','delivery'))
         self.assertEqual(result['status'],'conflict')
+        self.assertEqual(self.store.status()['pair']['status'],'paused')
         self.assertEqual(result['remaining_commits'],commits[1:])
         return commits
 
@@ -190,6 +315,7 @@ class IntegrationTests(unittest.TestCase):
         (a/'shared.txt').write_text('resolved\n',encoding='utf-8');git(a,'add','--','shared.txt')
         result=pair.execute(self.arguments('integrate','--task','delivery','--continue'))
         self.assertTrue(result['success']);self.assertEqual((a/'tail.txt').read_text(),'tail\n')
+        self.assertEqual(result['collaboration_status'],'paused')
 
     def test_conflict_abort_preserves_original_receiver_commit(self):
         self.conflict();a=Path(self.trees['a']['path'])
@@ -210,6 +336,7 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):pair.execute(self.arguments('integrate','--task','delivery'))
         result=pair.execute(self.arguments('integrate','--task','delivery','--continue'))
         self.assertTrue(result['success'])
+        self.assertEqual(result['collaboration_status'],'paused')
         base=self.store.status()['pair']['base_commit']
         self.assertEqual(git(self.trees['a']['path'],'rev-list','--count',base+'..HEAD'),'2')
 
