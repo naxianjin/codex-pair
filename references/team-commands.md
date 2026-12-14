@@ -69,6 +69,7 @@ assign --task <ID> --title <标题> --to A|B|C|D|auto
 | --- | --- | --- |
 | configure-task | `task`及可选`kind/capabilities/resources/priority/review_required` | 仅pending阶段可改；优先在assign一次给全，避免已派发后补规则 |
 | task-boundary | `task`、`evidence` | 原工具/回合结束并保存阶段后交回，供阻塞返修切换，不算业务完成 |
+| finish-stage | submit-stage 字段加 `message/token/result/requirements_version` | [一次交付并送审](stage-workflow.md)，优先用 --input-stdin，核对 submitted 回执 |
 | submit-stage | `task/artifact/contributors/checks/payload`及可选`priority` | 本人固定阶段送审，等待审核，不先整合 |
 | submit-integration | `sources`已审阶段ID数组、`artifact/checks/payload` | A为整合后具体版本独立送审，贡献来源包含分支及A冲突处理 |
 | review-status | 无JSON输入 | 分别展示可见成员、审核进程、队列、问题轮次、资源、阻塞证据及发布记录 |

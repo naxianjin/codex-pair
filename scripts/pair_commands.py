@@ -19,7 +19,7 @@ except ImportError:
 
 
 COMMANDS={'close-scope','renew-handshake','invite-member','confirm-member','member-presence','reverify-member','retire-member','transfer-approval',
-    'revise-requirements','revise-check-contract','configure-task','submit-stage','reviewer-policy','reviewer-reconcile','reviewer-retire',
+    'revise-requirements','revise-check-contract','configure-task','finish-stage','submit-stage','reviewer-policy','reviewer-reconcile','reviewer-retire',
     'review-issue','task-boundary','propose-reserve','record-quota-error','create-worktree','update-baseline',
     'cleanup-worktree','publish-policy','publish-stage','review-status','resume-stage','submit-integration','reviewer-replace','mark-unavailable','read-member-context','read-reviewer-checkpoint','consume-reviewer-checkpoint','cancel-task'}
 
@@ -36,6 +36,34 @@ def register(command,actor,body):
 
 COMMANDS.update({'settle-coordination','request-role-handoff','save-role-handoff','read-role-handoff',
                  'ack-role-handoff','designate-role-successor','take-role-handoff','role-handoff-status'})
+
+
+def prepare_artifact(store,member,p,cli):
+    artifact=dict(p['artifact']);bound=store.member(member)
+    workspace=json.loads(bound['proof']).get('git',{}).get('path') or bound['cwd']
+    if artifact.get('workspace') and Path(artifact['workspace']).resolve()!=Path(workspace).resolve():fail('Wrong artifact workspace / 交付来自本人登记工作树')
+    artifact['workspace']=workspace
+    if artifact['kind']=='commit':
+        try:
+            resolved=pair_workspace.git(workspace,'rev-parse','--verify','--end-of-options',artifact['head']+'^{commit}')
+            stamp=pair_workspace.tree_stamp(workspace)
+        except RuntimeError as exc:
+            fail('Artifact check failed / 固定候选核验失败: '+str(exc)[:500])
+        if resolved!=artifact['head']:fail('Candidate SHA mismatch / 提交身份不符')
+        if stamp['head']!=artifact['head'] or stamp['changes']:fail('Uncommitted artifact / 固定候选需HEAD匹配且无未提交业务改动')
+        commits=artifact.get('commits') or [artifact['head']]
+        if not commits or commits[-1]!=artifact['head']:fail('Commit list mismatch / 交付提交末项必须等于固定候选')
+        task=store.task(p['task'])
+        result=cli.pair_git.check_delivery(workspace,task['base_commit'],commits,json.loads(task['allowed_paths']))
+        if not result['passed']:fail('Review scope rejected / 固定送审版本超出任务范围或基准不符')
+    else:
+        for relative,expected in artifact.get('manifest',{}).items():
+            path=(Path(workspace)/relative).resolve()
+            if not path.is_relative_to(Path(workspace).resolve()) or path.is_symlink():fail('Snapshot path escaped / 快照路径越界')
+            actual=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            if actual!=expected:fail('Snapshot changed / 快照摘要不符')
+        artifact=pair_workspace.freeze_snapshot(store,workspace,artifact,json.loads(store.task(p['task'])['allowed_paths']))
+    return artifact
 
 
 def execute(store,args,cli):
@@ -145,26 +173,10 @@ def execute(store,args,cli):
         if set(p)!={'task','stage','digest','reason','required_checks'}:fail('Exact revision fields required / 修订字段不完整或含未知字段')
         return store.revise_check_contract(*actor,p['task'],p['stage'],p['digest'],p['reason'],p['required_checks'])
     if name=='configure-task':return store.configure_task(*actor,p.pop('task'),**p)
+    if name=='finish-stage':
+        return store.finish_stage(*actor,p,lambda:prepare_artifact(store,args.member,p,cli))
     if name=='submit-stage':
-        artifact=p['artifact'];bound=store.member(args.member)
-        workspace=json.loads(bound['proof']).get('git',{}).get('path') or bound['cwd']
-        if artifact.get('workspace') and Path(artifact['workspace']).resolve()!=Path(workspace).resolve():fail('Wrong artifact workspace / 交付来自本人登记工作树')
-        artifact['workspace']=workspace
-        if artifact['kind']=='commit':
-            if pair_workspace.git(workspace,'rev-parse','--verify',artifact['head']+'^{commit}')!=artifact['head']:fail('Candidate SHA mismatch / 提交身份不符')
-            if pair_workspace.tree_stamp(workspace)['head']!=artifact['head'] or pair_workspace.tree_stamp(workspace)['changes']:fail('Uncommitted artifact / 固定候选需HEAD匹配且无未提交业务改动')
-            commits=artifact.get('commits') or [artifact['head']]
-            if not commits or commits[-1]!=artifact['head']:fail('Commit list mismatch / 交付提交末项必须等于固定候选')
-            task=store.task(p['task'])
-            result=cli.pair_git.check_delivery(workspace,task['base_commit'],commits,json.loads(task['allowed_paths']))
-            if not result['passed']:fail('Review scope rejected / 固定送审版本超出任务范围或基准不符')
-        else:
-            for relative,expected in artifact.get('manifest',{}).items():
-                path=(Path(workspace)/relative).resolve()
-                if not path.is_relative_to(Path(workspace).resolve()) or path.is_symlink():fail('Snapshot path escaped / 快照路径越界')
-                actual=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-                if actual!=expected:fail('Snapshot changed / 快照摘要不符')
-            artifact=pair_workspace.freeze_snapshot(store,workspace,artifact,json.loads(store.task(p['task'])['allowed_paths']))
+        artifact=prepare_artifact(store,args.member,p,cli)
         return store.submit_stage(*actor,p['task'],artifact,p['contributors'],p['checks'],p['payload'],priority=p.get('priority',0))
     if name=='submit-integration':
         artifact=p['artifact'];workspace=artifact['workspace']

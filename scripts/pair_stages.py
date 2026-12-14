@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
+from contextlib import nullcontext
 import json
 import math
 import re
@@ -50,7 +52,75 @@ class StageMixin:
                 PRIMARY KEY(member,binding_version,digest,start,end))''')
             db.execute('PRAGMA user_version=13')
 
-    def submit_stage(self,member,session,cwd,task_id,artifact,contributors,checks,payload,*,priority=0):
+    def finish_stage(self,member,session,cwd,p,prepare):
+        """先核对原领取，再固定文件；数据库交付、通知和送审共用一次提交。"""
+        fields={'task','message','token','requirements_version','result','artifact','contributors','checks','payload'}
+        if (set(p)-{'priority'}!=fields or not all(isinstance(p[k],str) and p[k].strip() for k in ('task','message','token','result'))
+                or not p['token'].isascii() or type(p['requirements_version']) is not int
+                or type(p.get('priority',0)) is not int or not 0<=p.get('priority',0)<=100
+                or not isinstance(p['payload'],dict) or not isinstance(p['artifact'],dict)
+                or not isinstance(p['contributors'],list) or not isinstance(p['checks'],list)
+                or not isinstance(p['artifact'].get('workspace',''),str)):
+            fail('Invalid finish fields / 需要完整交付、原领取凭据和准确需求版本')
+        safe_evidence(p['result'])
+        material={k:v for k,v in p.items() if k!='token'}
+        if p['token'] in encoded(material):fail('Claim token in evidence / 交付材料不能包含领取令牌')
+        fingerprint=digest(material)
+        key='finish_stage:'+p['message']
+        actor=(member,session,cwd)
+
+        def verify(db):
+            self._binding(db,*actor)
+            msg=db.execute("SELECT * FROM messages WHERE id=? AND kind='task' AND task_id=? AND recipient=?",
+                           (p['message'],p['task'],member)).fetchone()
+            if (not msg or not self._message_current(db,msg) or msg['process_status'] not in ('claimed','completed')
+                    or not secrets.compare_digest(msg['claim_token'] or '',p['token'])):
+                fail('Invalid stage claim / 仅原领取者可交付业务阶段')
+            task=db.execute('SELECT * FROM tasks WHERE id=?',(p['task'],)).fetchone()
+            if (task['assignee']!=member or not task['review_required'] or task['task_kind'] in ('planning','coordination')
+                    or task['requirements_version']!=p['requirements_version'] or p['payload'].get('baseline')!=task['base_commit']):
+                fail('Stage contract changed / 请核对任务归属、需求版本及基准')
+            old=self._option(db,key)
+            if old:
+                if old['fingerprint']!=fingerprint:fail('Finish request changed / 已保存的交付不能换材料重试')
+                if old['receipt']['submitted']:return dict(old['receipt'],duplicate=True,next='check_review_status')
+            if msg['delivery_status'] in ('unknown','failed','delivering'):
+                fail('Delivery unresolved / 先核对原消息的投递结果，不重放')
+            self._require_recovery_open(db,member=member,task_id=p['task'])
+            if msg['process_status']=='completed':
+                if (task['status']!='review_wait' or task['result']!=p['result']
+                        or json.loads(task['commits_json'])!=commits or (not old and not commits)
+                        or db.execute('SELECT 1 FROM review_stages WHERE task_id=?',(task['id'],)).fetchone()):
+                    fail('Delivery mismatch / 仅可补送与原交付相同且尚未送审的候选')
+            elif task['status']!='active':fail('Task not active / 当前任务不可交付')
+
+        artifact=p['artifact']
+        commits=[]
+        if artifact.get('kind')=='commit':
+            commits=artifact.get('commits',[artifact.get('head')])
+            if (not isinstance(commits,list) or not commits or commits[-1]!=artifact.get('head')
+                    or any(not isinstance(c,str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',c) for c in commits)):
+                fail('Invalid commits / 需要完整提交列表并以候选 HEAD 结尾')
+        elif (artifact.get('kind')!='snapshot' or artifact.get('baseline')!=p['payload'].get('baseline')
+                or not isinstance(artifact.get('manifest'),dict) or 'commits' in artifact):
+            fail('Invalid snapshot / 需要同一基准和快照清单')
+        with self.transaction() as db:
+            receipt=verify(db)
+            if receipt:return receipt
+        frozen=prepare()
+        with self.transaction() as db:
+            receipt=verify(db)
+            if receipt:return receipt
+            done=self.complete(*actor,p['message'],p['token'],p['result'],commits=commits,_db=db)
+            stage=self.submit_stage(*actor,p['task'],frozen,p['contributors'],p['checks'],p['payload'],
+                                    priority=p.get('priority',0),_db=db)
+            receipt={'completed':True,'submitted':bool(stage),'duplicate':False,'delivery_reused':done['duplicate'],
+                     'task':p['task'],'stage':stage['id'] if stage else None,'digest':stage['digest'] if stage else None,
+                     'next':'await_review' if stage else 'retry_after_capacity'}
+            self._put(db,key,{'fingerprint':fingerprint,'receipt':receipt})
+            return receipt
+
+    def submit_stage(self,member,session,cwd,task_id,artifact,contributors,checks,payload,*,priority=0,_db=None):
         if not isinstance(artifact,dict) or artifact.get('kind') not in ('commit','snapshot'): fail('Fixed artifact required / 必须固定提交或快照')
         if artifact['kind']=='commit' and (not isinstance(artifact.get('head'),str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',artifact['head'])): fail('Full SHA required / 要求完整候选SHA')
         if artifact['kind']=='snapshot' and not artifact.get('manifest'): fail('Snapshot manifest required / 非提交成果必须固定快照清单')
@@ -59,7 +129,7 @@ class StageMixin:
         for field in ('objective','acceptance','environment','lockfiles','baseline'):
             if field not in payload: fail('Missing review material / 缺少送审字段: '+field)
         safe_evidence(encoded({'artifact':artifact,'contributors':contributors,'checks':checks,'payload':payload}))
-        with self.transaction() as db:
+        with (self.transaction() if _db is None else nullcontext(_db)) as db:
             actor=self._binding(db,member,session,cwd)
             task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
             if not task or task['assignee']!=member or task['task_kind'] in ('planning','coordination'): fail('Owned business stage required / 只对本人业务阶段送审，不递归审核回执')
@@ -95,7 +165,9 @@ class StageMixin:
             previous=db.execute('SELECT max(version) FROM review_stages WHERE task_id=?',(task_id,)).fetchone()[0] or 0
             try:from .pair_diagnostics import capacity
             except ImportError:from pair_diagnostics import capacity
-            if count>=capacity(db,'stage_capacity'): fail('Review backlog full / 成员待审阶段已到当前上限；已保存交付不会丢弃')
+            if count>=capacity(db,'stage_capacity'):
+                if _db is not None:return None
+                fail('Review backlog full / 成员待审阶段已到当前上限；已保存交付不会丢弃')
             db.execute("UPDATE review_stages SET status='stale',updated=? WHERE task_id=? AND status<>'stale'",(time.time(),task_id))
             key=uuid.uuid4().hex;now=time.time()
             db.execute('''INSERT INTO review_stages(id,task_id,version,requirements_version,artifact,digest,contributors,checks,payload,status,priority,created,updated)

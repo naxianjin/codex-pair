@@ -30,7 +30,7 @@ except ImportError:
     from pair_quota_consent import QuotaConsentMixin
     from pair_compatibility import CompatibilityMixin
 
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 import hashlib
 import json
 import os
@@ -1045,12 +1045,12 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             self.event(db,'scope_closed',**record)
             return {'closed':True,'duplicate':False,'scope':record,'goal_completed':False,'bridge_unchanged':True}
 
-    def complete(self, member_id, session, cwd, message_id, token, result, *, commits=(), partial=False, goal_complete=False):
+    def complete(self, member_id, session, cwd, message_id, token, result, *, commits=(), partial=False, goal_complete=False, _db=None):
         if not result.strip():
             raise PairError('Completion requires a meaningful result / 完成任务需要实质结果')
         if any(not re.fullmatch(r'[0-9a-fA-F]{40,64}',c) for c in commits):
             raise PairError('Use full commit hashes / 请使用完整提交 SHA')
-        with self.transaction() as db:
+        with (self.transaction() if _db is None else nullcontext(_db)) as db:
             member=self._binding(db,member_id,session,cwd)
             message=db.execute('SELECT * FROM messages WHERE id=?',(message_id,)).fetchone()
             if not message or message['recipient']!=member_id or not secrets.compare_digest(message['claim_token'] or '',token):
@@ -1427,7 +1427,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                  'state_directory':str(self.directory),
                  'state_root':str(self.state_root),'member_codex_home':member['codex_home'],
                  'actor_cwd':member['cwd'],'workspace':member_workspace(member),
-                 'instructions':'先在 actor_cwd 作为工具工作目录运行 claim_argv，只有 claimed=true 才执行；然后阅读 skill_path 和 references/protocol.md。任务文件与 Git 操作使用 workspace；claim/complete 仍从 actor_cwd 执行，不修改会话根目录。领取回执使用 --compact，避免工具截断 JSON；解析失败不代表领取失败，不得自动重试 claim。普通重复领取返回 false 时立即结束。原领取回执确实遗失时，仅原会话可显式 recover-claim 取回原令牌，核实进度后继续，不能从头重复执行。完成后调用 complete，带回 claim_token 与实质结果。提问后结束回合，保留原任务令牌；收到回复后完成回复消息并继续原任务。不要自行重派任务。',
+                 'instructions':'读 skill_path。在 actor_cwd 先检查交接，再执行 claim_argv。仅 claimed=true 时处理，领取回执丢失先对账。文件和 Git 使用 workspace，协议命令保留原目录。按消息类型读取 reference，普通消息用 complete 收尾。',
                  'claim_argv':common+['claim']+binding+['--message',message['id'],'--compact'],
                  'complete_argv_template':common+['complete']+binding+['--message',message['id'],'--token','<claim_token>','--body-file','<UTF-8-result-file>']}
         if required:
@@ -1437,8 +1437,21 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             payload['instructions']+=' 必须逐条 read-delivery 分页读至 next_offset=null，再用对应 digest 执行 ack-delivery；结果消息只阅读和收尾，不重新执行原任务。'
         if message['kind']=='result':payload['task']={'id':task['id'],'status':task['status']} if task else None
         payload['checkpoint_check_argv']=common+['check-checkpoint']+binding
-        payload['instructions']+=' 每次恢复工作先执行 checkpoint_check_argv；存在交接则完整读取并持久化接管后清理，缺失则不读取历史。协助执行、额度交接消息先读 references/assistance.md，不能直接 complete 代替专用接口。'
-        payload['instructions']+=' 委托问答、原生审批和超时通知先读 references/approval-review.md。普通提问使用 ask-question 并结束回合；回答不替代权限批准。用户变更授权时 A 先登记 delegation-policy；审批只用 review-approval，超时重发先用 prepare-approval-retry，获批操作结束后 B 用 report-approval 记录结果。'
+        kind=message['kind']
+        if kind=='task':
+            payload['reference']='references/stage-workflow.md'
+            if task and task['review_required'] and task['task_kind'] not in ('planning','coordination'):
+                payload['finish_stage_argv']=common+['finish-stage']+binding+['--input-stdin']
+                payload['instructions']+=' 完整交付优先用 finish_stage_argv，核对 submitted，不重复 complete。'
+        elif kind in ('checkpoint','checkpoint_resume','execution_request','execution_result'):
+            payload['reference']='references/assistance.md'
+            payload['instructions']+=' 使用对应的协助或检查点接口，不能用普通完成命令代替专用接口。'
+        elif kind in ('question','reply','approval_review'):
+            payload['reference']='references/approval-review.md'
+            payload['instructions']+=' 答复不等于审批。审批仅用 review-approval，未知结果先对账。'
+        elif kind=='note' and message.get('dedupe_key','').startswith('integration-ready:'):
+            payload['reference']='references/team-commands.md'
+            payload['instructions']+=' 参照接收整合待办小节，必须指定 --notice。'
         encoded=json.dumps(payload,ensure_ascii=True)
         if len(encoded)>8000:
             payload['body']=None
