@@ -237,6 +237,7 @@ def build_parser():
     cmd.add_argument('--digest',required=True)
     body(cmd,True)
     cmd=command('integrate','检查交付范围并按 SHA 整合；自动暂停新投递并保留冲突')
+    cmd.add_argument('--notice',help='已领取的整合待办消息 ID，须与当前已审交付一致')
     cmd.add_argument('--task')
     cmd.add_argument('--worktree')
     cmd.add_argument('--commit',action='append',default=[])
@@ -425,13 +426,25 @@ def apply_plan(store,plan,*,continuing=False):
 
 
 def integrate(store,args):
-    if store.setting('review_required'):
+    notice=getattr(args,'notice',None)
+    reviewed=store.setting('review_required')
+    if notice is not None and (not reviewed or not notice or not args.task or args.continue_integration or args.abort or args.worktree):
+        raise PairError('Invalid integration notice arguments / 整合待办仅用于指定任务首次整合到默认接收树')
+    if reviewed:
         try:from .pair_windows import current_window
         except ImportError:from pair_windows import current_window
         window=current_window(getattr(args,'codex',None))
         with store.transaction() as db:store._a_actor(db,'A',window['session_uuid'],window['cwd'])
     with FileLock(store.directory/'integration.lock',timeout=30),FileLock(store.control_lock,timeout=30):
         with store.transaction() as db:
+            if notice:
+                expected=store.require_integration_notice(db,args.task,notice,window)
+                if args.commit and args.commit!=expected:raise PairError('Commit list differs from notice / 提交与待办不符')
+            elif reviewed and not args.continue_integration and not args.abort and db.execute(
+                    """SELECT 1 FROM messages WHERE task_id=? AND recipient='A' AND kind='note'
+                       AND delivery_id LIKE 'stage:%' AND process_status='claimed' AND dedupe_key LIKE 'integration-ready:%'""",
+                    (args.task,)).fetchone():
+                raise PairError('Integration notice required / 当前任务有已领取的整合待办，须指定 --notice')
             db.execute("UPDATE collaborations SET status='paused',revision=revision+1")
             store.event(db,'control',state='paused',reason='integration')
         if args.continue_integration or args.abort:
@@ -454,10 +467,14 @@ def integrate(store,args):
             return apply_plan(store,plan,continuing=True)
         if not args.task:raise PairError('--task is required / 必须选择交付任务')
         task=store.task(args.task)
-        if store.setting('review_required'):store.require_reviewed(task['id'])
+        if store.setting('review_required'):
+            stage=store.require_reviewed(task['id'])
+            if notice and store.message(notice)['delivery_id']!='stage:'+stage['id']:
+                raise PairError('Stale integration notice / 审核版本已变化')
         if task['status'] not in ('delivered','integrated'):
             raise PairError('Task has no accepted commit delivery / 任务尚未交付可验收的提交')
         commits=json.loads(task['commits_json'] or '[]')
+        if notice and commits!=expected:raise PairError('Commit list differs from notice / 提交与待办不符')
         if args.commit and args.commit!=commits:
             raise PairError('Commit list differs from delivery / 指定提交与任务交付列表不同')
         if not commits:raise PairError('No commits supplied / 任务没有提交')

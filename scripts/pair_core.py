@@ -833,6 +833,8 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                         return {'claimed':False,'reason':'delivery_failed' if unavailable['delivery_status']=='failed' and unavailable['process_status']=='unclaimed' else 'already_'+unavailable['process_status'],
                                 'delivery_status':unavailable['delivery_status'],'process_status':unavailable['process_status']}
                 return {'claimed':False,'reason':'already_claimed_or_unavailable'}
+            if self._integration_notice_blocked(db,message):
+                return {'claimed':False,'reason':'integration_waiting'}
             if message['kind']=='task':
                 reasons=self._recovery_gate(db,member=member_id,task_id=message['task_id'])
                 if collaboration_state=='paused' or reasons:
@@ -1044,7 +1046,8 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                     self._put(db,'reviewer_auto',False)
                     self._put(db,'automatic_recovery',False)
                 elif self._option(db,'closed_scope',{}).get('message')!=message_id and not db.execute("SELECT 1 FROM tasks WHERE id NOT LIKE 'pair-plan-%' AND (created>=? OR status IN ('active','pending')) LIMIT 1",(plan['created'],)).fetchone():
-                    raise PairError('Register next work / 请先登记后续任务，或用 --goal-complete 确认原目标完成')
+                    if not self._plan_has_integration(db,message['task_id'],member_id):
+                        raise PairError('Register next work / 请先登记后续任务，或用 --goal-complete 确认原目标完成')
             if message['delivery_id']:self._require_ack(db,member_id,message['delivery_id'])
             if message['kind']=='task':
                 repair=self._continuation_repair_link(db,message['task_id'])
@@ -1087,6 +1090,72 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             self._schedule(db)
             return {'completed':True,'duplicate':False}
 
+    def _integration_stage(self,db,task_id,*,notice=None):
+        """只把当前有效且已收妥的提交交给统筹。通知本身不取得 Git 写权限。"""
+        task=db.execute("SELECT * FROM tasks WHERE id=? AND status='delivered' AND review_required=1",(task_id,)).fetchone()
+        if not task or task['task_kind']=='integration' or not json.loads(task['commits_json'] or '[]'):return None
+        if self._effective_obligation_task(db,task_id)!=task_id or not self._stage_passed(db,task_id):return None
+        if self._recovery_unresolved(db,task_id,own_notice=notice):return None
+        results=list(db.execute("SELECT * FROM messages WHERE task_id=? AND kind='result'",(task_id,)))
+        if not results or any(r['process_status']!='completed' or r['delivery_status']=='failed' for r in results):return None
+        stage=db.execute("""SELECT s.id,s.digest,s.requirements_version,d.commits_json FROM review_stages s
+            JOIN deliveries d ON d.id='stage:'||s.id AND d.task_id=s.task_id
+            WHERE s.task_id=? AND s.status='passed' ORDER BY s.version DESC LIMIT 1""",(task_id,)).fetchone()
+        if not stage or json.loads(stage['commits_json'])!=json.loads(task['commits_json']):return None
+        return stage
+
+    def _notify_integrations(self,db):
+        owner='A'
+        if self._coordinator(db)!=owner or not self._team_ready(db) or not self._member_eligible(db,owner):return
+        version=self._member(db,owner)['binding_version']
+        for task_id, in db.execute("SELECT id FROM tasks WHERE status='delivered' AND review_required=1 ORDER BY id").fetchall():
+            if self._recovery_gate(db,member=owner,task_id=task_id):continue
+            stage=self._integration_stage(db,task_id)
+            if not stage:continue
+            key='integration-ready:'+stage['id']+':'+owner+':'+str(version)
+            if db.execute('SELECT 1 FROM messages WHERE dedupe_key=?',(key,)).fetchone():continue
+            body=('整合待办，先分页读取并确认固定阶段。核对当前需求、审核摘要、接收树及已有整合记录。'
+                  '仅在版本仍有效、原授权允许且接收树空闲时，用 integrate --task <任务ID> --notice <本消息ID>，不得省略 --notice。'
+                  '若已换版、已整合、暂停、冲突或执行不明，仅记录现状，不重放、不自动继续。'
+                  '完成本通知不代表整合成功。\n'+dumps({'task':task_id,'stage':stage['id'],
+                      'digest':stage['digest'],'requirements_version':stage['requirements_version']}))
+            msg=self._send(db,owner,owner,body,kind='note',task_id=task_id,dedupe_key=key)
+            db.execute('UPDATE messages SET delivery_id=? WHERE id=?',('stage:'+stage['id'],msg['id']))
+            self.event(db,'integration_requested',message=msg['id'],task=task_id,stage=stage['id'])
+
+    def _integration_notice_blocked(self,db,msg):
+        if msg['kind']!='note' or not msg['delivery_id'] or not msg['dedupe_key'].startswith('integration-ready:'):
+            return False
+        return (not self._team_ready(db) or not self._member_eligible(db,'A') or self._member_suspended(db,'A')
+                or self._checkpoint_read_required(db,'A') or bool(self._recovery_gate(db,member='A',task_id=msg['task_id']))
+                or db.execute("""SELECT 1 FROM tasks WHERE assignee='A' AND status IN
+                    ('active','blocked','waiting_execution','quota_wait','checkpoint_wait','requirements_wait')""").fetchone() is not None)
+
+    def require_integration_notice(self,db,task_id,notice_id,window):
+        actor=self._a_actor(db,'A',window['session_uuid'],window['cwd'])
+        msg=db.execute("SELECT * FROM messages WHERE id=? AND task_id=? AND kind='note' AND recipient='A'",
+                       (notice_id,task_id)).fetchone()
+        if (not msg or msg['process_status']!='claimed' or not self._message_current(db,msg)
+                or self._integration_notice_blocked(db,msg) or self._cli_compatibility_gate(db,'A','new_delivery')):
+            raise PairError('Invalid integration notice / 需当前 A 已领取的整合待办')
+        stage=self._integration_stage(db,task_id,notice=notice_id)
+        if (not stage or msg['delivery_id']!='stage:'+stage['id']
+                or msg['dedupe_key']!='integration-ready:'+stage['id']+':A:'+str(actor['binding_version'])):
+            raise PairError('Stale integration notice / 成果已变化或原执行未收尾，不能按此通知整合')
+        self._require_ack(db,'A',msg['delivery_id'])
+        return json.loads(stage['commits_json'])
+
+    def _plan_has_integration(self,db,plan_id,member):
+        # 审核在规划期间完成时，让规划交回工作树；无关通知不能替代本次规划。
+        for task_id in self._option(db,'plan_reviews:'+plan_id,[]):
+            stage=self._integration_stage(db,task_id)
+            if not stage:continue
+            msg=db.execute("""SELECT * FROM messages WHERE task_id=? AND recipient=? AND kind='note'
+                AND delivery_id=? AND process_status='unclaimed' AND delivery_status IN ('pending','retry')""",
+                (task_id,member,'stage:'+stage['id'])).fetchone()
+            if msg and self._message_current(db,msg):return True
+        return False
+
     def _stage_complete(self, db):
         if self._option(db,'closed_scope'):return
         if not self._option(db,'review_required',False):
@@ -1101,6 +1170,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
         if db.execute('SELECT status FROM collaborations').fetchone()[0]!='running':return
         pending_reviews=[]
         if self._option(db,'review_required',False):
+            self._notify_integrations(db)
             # 只依赖已经收尾的已审阶段，不等待无关模块全部结束。
             if db.execute("SELECT 1 FROM tasks WHERE id LIKE 'pair-plan-%' AND status NOT IN ('completed','integrated')").fetchone():return
             tasks=[r[0] for r in db.execute("SELECT id FROM tasks WHERE id NOT LIKE 'pair-plan-%' AND status IN ('completed','integrated') ORDER BY id")
@@ -1129,6 +1199,8 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
               '若原目标已经全部实现，用complete --goal-complete并附验收依据完成本任务，停止自动接续。'
               '需要新的授权或关键用户信息时，登记blocked任务说明具体缺口，不伪造完成或自行扩大范围。\n原目标：\n'+goal)
         if pending_reviews:
+            self._put(db,'plan_reviews:'+task_id,[key for key,_ in pending_reviews])
+            body+='\n若本次待协调阶段已通过且系统已登记整合待办，可直接完成本规划让出工作树，不另建重复任务。'
             body+='\n待协调交付（不是审核通过；先读取交付，审核任务不能依赖被审任务先通过）：\n'+dumps([
                 {'task':key,'status':status,'delivery_id':'delivery:'+key} for key,status in pending_reviews])
         now=time.time()
@@ -1403,6 +1475,7 @@ class Daemon:
             busy_workspaces.update(member_workspace(members[r['member']]) for r in db.execute("SELECT member FROM approval_requests WHERE status='pending'"))
             message=next((m for m in candidates if not ((m['task_id'] or '').startswith('pair-plan-') and self.store._option(db,'closed_scope')) and self.store._message_current(db,m) and self.store._assistance_dispatchable(db,m)
                           and (members[m['recipient']]['delivery_mode']=='manual' or not self.store._cli_compatibility_gate(db,m['recipient'],'new_delivery'))
+                          and not self.store._integration_notice_blocked(db,m)
                           and (m['kind']!='task' or not self.store._recovery_gate(db,member=m['recipient'],task_id=m['task_id']))
                 and (m['kind']=='approval_review' or member_workspace(members[m['recipient']]) not in busy_workspaces)
                 and (m['dedupe_key']!='window-ready' or self.store.window_verified(db))),None)

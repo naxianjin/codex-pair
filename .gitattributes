@@ -33,3 +33,7 @@ validation/bytecode-provenance-20261105/clr-guest-runtime-contract.json -text wh
 validation/bytecode-provenance-20261105/check-system-image-run.py -text whitespace=cr-at-eol
 validation/bytecode-provenance-20261105/Invoke-SystemImageRestrictedDiagnostic.ps1 -text whitespace=cr-at-eol
 validation/bytecode-provenance-20261105/run-system-image-entry.py -text whitespace=cr-at-eol
+
+# 保留交接协议和运行脚本在清单中的原始换行字节。
+references/team-commands.md -text whitespace=cr-at-eol
+scripts/pair_core.py -text whitespace=cr-at-eol

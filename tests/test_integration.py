@@ -72,6 +72,61 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result['git']['worktrees'],self.trees)
         self.assertEqual((a/'user.txt').read_text(encoding='utf-8'),'用户修改')
 
+    def test_reviewed_notice_integrates_only_current_acknowledged_commit(self):
+        head=self.commit('B','code.py','ok=True\n')
+        self.deliver(['code.py'],[head])
+        self.store.setting('review_required',True)
+        self.store.setting('window_flow',{'goal':'整合已审提交'})
+        a=self.store.member('A');b=self.store.member('B')
+        actor=('A',a['session_uuid'],a['cwd'])
+        def ack(delivery):
+            page=self.store.read_delivery(*actor,delivery)
+            self.assertIsNone(page['next_offset'])
+            self.store.ack_delivery(*actor,delivery,page['digest'])
+        def approve(label):
+            stage=self.store.submit_stage('B',b['session_uuid'],b['cwd'],'delivery',{'kind':'commit','head':head},
+                [{'member':'B','provider':'openai','model':'fixture'}],[],
+                {'objective':label,'acceptance':['unit'],'environment':{},'lockfiles':[],'baseline':self.store.status()['pair']['base_commit']})
+            with self.store.transaction() as db:
+                db.execute("UPDATE review_stages SET status='passed',verdict='passed' WHERE id=?",(stage['id'],))
+                db.execute("UPDATE tasks SET status='delivered' WHERE id='delivery'")
+        approve('初稿')
+        result=next(m for m in self.store.status()['messages'] if m['kind']=='result')
+        claim=self.store.claim(*actor,message_id=result['id'])
+        ack('delivery:delivery')
+        self.store.complete(*actor,result['id'],claim['claim_token'],'确认原交付')
+        def take():
+            msg=next(m for m in self.store.status()['messages'] if m['kind']=='note' and m['process_status']=='unclaimed')
+            return self.store.claim(*actor,message_id=msg['id'])
+        def integrate(msg):
+            return pair.execute(self.arguments('integrate','--task','delivery','--notice',msg['id']))
+        target=Path(a['cwd'])/'code.py'
+        with patch('scripts.pair_windows.current_window',return_value=a),patch.dict(os.environ,{'CODEX_THREAD_ID':a['session_uuid']}),patch('scripts.pair.Path.cwd',return_value=Path(a['cwd'])):
+            first=take()
+            with self.assertRaisesRegex(PairError,'Integration notice required'):
+                pair.execute(self.arguments('integrate','--task','delivery'))
+            with self.assertRaisesRegex(PairError,'acknowledgement required'):integrate(first)
+            ack(first['delivery_id'])
+            approve('同一提交重新审核')
+            self.store.schedule()
+            with self.assertRaisesRegex(PairError,'Stale integration notice'):integrate(first)
+            self.assertFalse(target.exists())
+            self.assertEqual(self.store.status()['pair']['status'],'running')
+            self.store.complete(*actor,first['id'],first['claim_token'],'旧待办已失效')
+            current=take()
+            ack(current['delivery_id'])
+            with self.store.transaction() as db:
+                db.execute("UPDATE messages SET delivery_status='unknown' WHERE id=?",(current['id'],))
+            with self.assertRaisesRegex(PairError,'Stale integration notice'):integrate(current)
+            self.assertFalse(target.exists())
+            with self.store.transaction() as db:
+                db.execute("UPDATE messages SET delivery_status='accepted',remote_status='inProgress' WHERE id=?",(current['id'],))
+            self.assertTrue(integrate(current)['success'])
+            self.assertEqual(target.read_text(),'ok=True\n')
+            self.assertEqual(self.store.status()['pair']['status'],'paused')
+            self.store.complete(*actor,current['id'],current['claim_token'],'已整合，等待明确继续')
+            self.assertEqual(self.store.task('delivery')['status'],'integrated')
+
     def test_multi_commit_delivery_scope_and_idempotent_integration(self):
         commits=[self.commit('B','src/one.py','one=1\n'),self.commit('B','src/two.py','two=2\n')]
         self.deliver(['src/'],commits)

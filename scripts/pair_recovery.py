@@ -1415,7 +1415,7 @@ class RecoveryMixin:
         if not read or read['digest'] != row['proposal_digest'] or read['read_end'] < len(row['proposal']):
             fail('Recovery material unread / 恢复材料未按准确摘要完整分页读取')
 
-    def _recovery_unresolved(self, db, task_id=None, *, ignore_terminal_workspace_activity=False):
+    def _recovery_unresolved(self, db, task_id=None, *, ignore_terminal_workspace_activity=False, own_notice=None):
         clause = ' AND task_id=?' if task_id else ''; values = (task_id,) if task_id else ()
         managed_scope = ' AND (s.task_id=? OR s.id IS NULL)' if task_id else ''
         if db.execute("""SELECT 1 FROM managed_permissions p LEFT JOIN review_stages s
@@ -1430,6 +1430,11 @@ class RecoveryMixin:
             return True
         for message in self._running(db):
             if task_id and message['task_id'] != task_id:
+                continue
+            # 仅放行 A 在本条已领取的通知回合中核对自身，未知和排队回执仍阻塞。
+            if (message['id']==own_notice and message['kind']=='note' and message['recipient']=='A'
+                    and message['process_status']=='claimed' and message['delivery_status']=='accepted'
+                    and message['remote_status']=='inProgress'):
                 continue
             # 接续者自己的新回合可使旧终态消息显示 workspace_busy，不能把它误作原工具复活。
             if (ignore_terminal_workspace_activity and message['delivery_status'] == 'accepted'
