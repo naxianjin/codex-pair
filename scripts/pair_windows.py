@@ -190,12 +190,29 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
         raise PairError('Bridge startup unconfirmed / 消息桥存活尚未确认，保留进程与日志，禁止重复启动')
 
 
-def invitation(store, cli, goal):
+def invitation(store, cli, goal, *, pending_window=None):
     flow=store.setting('window_flow')
     if flow:
         path=Path(flow['invitation'])
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=flow['sha256']:
+        content=path.read_bytes() if path.is_file() else None
+        if content is None or hashlib.sha256(content).hexdigest()!=flow['sha256']:
             raise PairError('Invitation changed / 原邀请已修改或缺失，保留现场，不覆盖用户文件')
+        # 并发 start 只能复用仍可接受的 B 邀请，显式恢复旧绑定不依赖邀请有效期。
+        if pending_window is not None:
+            payload=json.loads(content)
+            with store.transaction() as db:
+                if db.execute('SELECT status FROM collaborations').fetchone()[0]!='running':
+                    raise PairError('Invitation paused / 原协作未运行，不能复用邀请')
+                inviter=store._member(db,'A')
+                if inviter['session_uuid']==pending_window['session_uuid']:
+                    proof=json.loads(inviter['proof'])
+                    if (any(canonical_path(inviter[k])!=canonical_path(pending_window[k]) for k in ('codex_home','cwd'))
+                            or any(proof.get(k)!=pending_window['proof'].get(k) for k in ('accountFingerprint','modelProvider','model'))):
+                        raise PairError('Original binding required / 原 A 的目录或身份不符，不能沿用绑定')
+                if payload.get('protocol')=='codex-pair/windows/2':
+                    invite=store._validate_invite(db,payload)
+                    if invite['state']!='open' or store._invitation_seat(db,invite)!='B':
+                        raise PairError('Invitation consumed / 原邀请已不能用于加入 B')
     else:
         status=store.status()
         project=status['pair']['project']
@@ -281,8 +298,8 @@ def start(args, cli):
                     if old.setting('window_flow')['goal']!=goal:
                         raise PairError('Existing goal differs / 尚有未接受的旧邀请；先明确处理原目标，不静默复用或改写')
                     inviter=status['members'][0]
-                    same=inviter['session_uuid']==window['session_uuid'] and canonical_path(inviter['codex_home'])==window['codex_home']
-                    return dict(invitation(old,cli,old.setting('window_flow')['goal']),pair=old.pair_id,state_root=str(root),
+                    same=inviter['session_uuid']==window['session_uuid']
+                    return dict(invitation(old,cli,goal,pending_window=window),pair=old.pair_id,state_root=str(root),
                         role='A' if same else None,requires_accept=not same,status=status,
                         detail='已有本轮邀请；另一窗口接受邀请后登记为 B')
                 previous.append((old,status))

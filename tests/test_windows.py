@@ -186,6 +186,51 @@ class WindowTests(unittest.TestCase):
         started=self.start();again=self.start()
         self.assertEqual((again['pair'],again['role'],again['invite_path']),(started['pair'],'A',started['invite_path']))
 
+    def test_repeated_start_rejects_expired_invite_without_replacing_it(self):
+        started=self.start()
+        store=Store(started['pair'],state_root=started['state_root'])
+        path=Path(started['invite_path'])
+        before=path.read_bytes()
+        with store.transaction() as db:
+            db.execute("UPDATE invitations SET expires=0 WHERE state='open'")
+        with self.assertRaisesRegex(PairError,'Invitation expired'):
+            self.start()
+        self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(store.status()['pair']['status'],'running')
+        self.assertEqual(len(list(Path(started['state_root']).glob('*/state.sqlite3'))),1)
+
+    def test_repeated_start_does_not_offer_paused_invite(self):
+        started=self.start()
+        store=Store(started['pair'],state_root=started['state_root'])
+        store.control('paused')
+        with self.assertRaisesRegex(PairError,'Invitation paused'):
+            self.run_cli('B','start','--project',str(self.project),'--goal','修复目标项目')
+        self.assertEqual(store.status()['pair']['status'],'paused')
+
+    def test_repeated_start_rejects_same_session_in_other_home(self):
+        self.start()
+        self.windows['A']['codex_home']=self.windows['B']['codex_home']
+        with self.assertRaisesRegex(PairError,'Original binding required'):
+            self.start()
+
+    def test_repeated_start_requires_original_a_identity(self):
+        proof=self.windows['A']['proof']
+        proof['accountFingerprint']='a'*64
+        started=self.start()
+        for field,value in [('accountFingerprint','b'*64),('accountFingerprint',None),
+                            ('model','changed'),('modelProvider','changed')]:
+            with self.subTest(field=field,value=value),patch.dict(proof,{field:value}):
+                with self.assertRaisesRegex(PairError,'Original binding required'):
+                    self.start()
+        self.assertEqual(self.start()['pair'],started['pair'])
+
+    def test_repeated_start_requires_original_a_directory(self):
+        self.start()
+        self.windows['A']['cwd']=canonical_path(self.project)
+        self.windows['A']['proof']['cwd']=self.windows['A']['cwd']
+        with self.assertRaisesRegex(PairError,'Original binding required'):
+            self.start()
+
     def test_same_home_and_same_cwd_are_valid_but_same_session_is_not(self):
         self.windows['B']['codex_home']=self.windows['A']['codex_home']
         self.windows['B']['cwd']=self.windows['A']['cwd']

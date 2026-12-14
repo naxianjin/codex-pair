@@ -131,7 +131,7 @@
     "scripts/pair_validator_receipts.py": "1a19c68298b080705c3763ebc778f03e692c5d38986ac20486edb7a52dfde595",
     "scripts/pair_validator_worker.py": "16267f618d01389a0a5bc41843dbdfb7a815ec7c6b92d38565dc87db9d007f1e",
     "scripts/pair_watchdog.py": "61e375364d347f998608c822510216916f5fad8824e3225071815243e2b7dfcd",
-    "scripts/pair_windows.py": "539cc3b64c6a6e092caaf1932815fcaecfa358661456a36af4d41476bcb48527",
+    "scripts/pair_windows.py": "4b86a8ecf1b9cb7addfcdbc1381ced775ed713d5c9c836501d83078f831d3085",
     "scripts/pair_workspace.py": "2739ac69156832bb01eba11a55d6a0e8810dadd127c2a4a7dedf42918f9c3717"
   }
 }
