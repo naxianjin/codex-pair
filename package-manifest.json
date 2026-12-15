@@ -3,7 +3,7 @@
   "files": {
     "CHANGELOG.md": "dfb428e09cd1f40baee1064cf919e6b525e2be195b95804d63eb3e80479f3c1e",
     "POST_RELEASE_TESTS.md": "9d1aaec41382b81a14b2ea3b7afb51e26100db83ed89295c63f4c5400bc12678",
-    "README.md": "cd2a8de1780d90e41c668b7697a8befb581c5da1c7077ac1200724897d33bf32",
+    "README.md": "e052f4ce74f1da45c5e100853d3c2687a168864fa66371826047b916b935f761",
     "SKILL.md": "5abca0fdd464ae913a183150b1ae48831bbac7ec7a94229b69be45f4bb04e172",
     "agents/openai.yaml": "54e3c0a2e1e0a570e432023137f7747067ed22ac7220c87ab579b85c2a3deb4c",
     "assets/audit/WindowsSafeInput.cs": "6f1e2e716c5e7922b59a33b2a4e5570018b213469bf5a90ec48256b813d7003b",
@@ -91,7 +91,7 @@
     "scripts/build_windows_reader.py": "45299ab8053b30ec40e4bdf6f65d203945cf89b64e795dc68f01c2d1cc35f5a5",
     "scripts/install_skill.py": "677d87b159c45665599d6a2ea4d5055694b99b637019c1b5de106c125afa7117",
     "scripts/package_skill.py": "27ed8b8ad43e1c6aefbfb5fcb605e9166f4b5066a1942941cc4ebd0c7cda32db",
-    "scripts/pair.py": "7b4e29772751ca4f8427f9c66bf6f21fa94640df41a18c7f516951077026bdb1",
+    "scripts/pair.py": "65b632c7cac14f13b720bc0a705bc9e364025936853eb86eed648fb28ddd9230",
     "scripts/pair_approvals.py": "50368ea75c768baefe43b0af7f80765da80c140ef8677e77efc41434ee695f59",
     "scripts/pair_assistance.py": "634413e594b75270cd9f92e0196dda295ba282ef31c3ce3a739bf4052e87dad3",
     "scripts/pair_audit_adapter.py": "2ff86c994a4e3366f7695ff497bcc0cc8cfe3c0a681e9266ad27fd9f59cf1c23",
@@ -104,7 +104,7 @@
     "scripts/pair_control_events.py": "d484fa091cd862ec7f02d32fba600d41ed17ad14258c2704480d24c91ebe8fbd",
     "scripts/pair_control_hook.py": "8b0007c2a78d8829674c2759cba1490d13b2c396a28a4ab08b5c5e36fd58135d",
     "scripts/pair_control_runtime.py": "ac453923451134524117e04f6ebb593b23c18817b83f7f056f3e123068872de0",
-    "scripts/pair_core.py": "af06edc5ebfaf9ab6f4ffb0f850436807f01f46491356930b5652c60782e14f8",
+    "scripts/pair_core.py": "0af30aeea7d3c4947f5a3af97e6d54808f529e63796829687119b93058e026c2",
     "scripts/pair_diagnostics.py": "1c4b7c267b12bec779d97faea0316c2408830bd1b715bd88df0472869192c08e",
     "scripts/pair_git.py": "3427fc1bc2eea89c461b5ba1deb1b47d51d618abc0e57b99fcbad286a449f517",
     "scripts/pair_hidden_handoff.py": "3d45415d155d4d4f1ebbdfb6c4d044618919872391335dc1469be25a672e117b",
@@ -134,7 +134,7 @@
     "scripts/pair_validator_receipts.py": "1a19c68298b080705c3763ebc778f03e692c5d38986ac20486edb7a52dfde595",
     "scripts/pair_validator_worker.py": "16267f618d01389a0a5bc41843dbdfb7a815ec7c6b92d38565dc87db9d007f1e",
     "scripts/pair_watchdog.py": "61e375364d347f998608c822510216916f5fad8824e3225071815243e2b7dfcd",
-    "scripts/pair_windows.py": "6de23c90ab5e98be5d7e60c7cca0a5ed1a779e02e0d101e9c9c068d4634f7e46",
+    "scripts/pair_windows.py": "e6fc769a29d28f1f118c5425c6db8e835bec6465f3f3671d058c96f6b19e0927",
     "scripts/pair_workspace.py": "2739ac69156832bb01eba11a55d6a0e8810dadd127c2a4a7dedf42918f9c3717"
   }
 }

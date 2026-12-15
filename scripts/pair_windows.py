@@ -185,7 +185,8 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
                     raise
                 if on_started is not None:on_started(process.pid)
         _children.append(process)
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+8
+        observation='尚未完成首次探测'
         while time.monotonic()<deadline:
             code=process.poll()
             if code is not None:
@@ -194,11 +195,17 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
             # 不在守护循环的默认休眠间隔内反复覆盖探测标识。
             remaining=deadline-time.monotonic()
             if remaining<=0:break
-            runtime=store.status(probe_timeout=min(2,remaining))['runtime']
+            runtime=store.status(probe_timeout=remaining)['runtime']
+            observation=(f"进程匹配={runtime['pid']==process.pid}，持锁={runtime['lock_held']}，"
+                         f"本次回执={runtime['probe_confirmed']}")
             if (runtime['probe_confirmed'] and runtime['lock_held']
                     and runtime['pid']==process.pid and process.poll() is None):
                 return {'running':True,'pid':process.pid,'reused':False,'stdout':str(stdout_path),'stderr':str(stderr_path)}
-        raise PairError('Bridge startup unconfirmed / 消息桥存活尚未确认，保留进程与日志，禁止重复启动')
+        code=process.poll()
+        if code is not None:
+            raise PairError(f'Bridge exited / 消息桥启动后退出，退出码 {code}，日志见 {stdout_path} 和 {stderr_path}')
+        raise PairError(f'Bridge startup unconfirmed / 消息桥存活尚未确认，PID={process.pid}，{observation}。'
+                        f'请先用 status --probe 3 核对，禁止重复启动。日志见 {stdout_path} 和 {stderr_path}')
 
 
 def invitation(store, cli, goal, *, pending_window=None):

@@ -814,8 +814,6 @@ def execute(args):
     if args.command=='integrate':
         return integrate(store,args)
     if args.command=='status':
-        if args.probe<0 or args.probe>30:
-            raise PairError('--probe must be between 0 and 30 / 存活探测须在 0 至 30 秒之间')
         return store.status(probe_timeout=args.probe)
     if args.command in ('pause','resume','stop'):
         if args.command=='stop':

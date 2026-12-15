@@ -121,8 +121,7 @@ class FileLock:
             raise PairError('Redirected lock path / 锁文件路径存在重定向，拒绝写入')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stream = self.path.open('a+b')
-        if self.stream.seek(0, 2) == 0:
-            self.stream.write(b'0'); self.stream.flush()
+        # Windows 允许锁定 EOF 以外的字节。先锁定再初始化，避免并发写入已锁住的首字节。
         deadline = time.monotonic()+self.timeout
         while True:
             try:
@@ -133,12 +132,22 @@ class FileLock:
                 else:
                     import fcntl
                     fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
+                break
             except OSError as exc:
                 if time.monotonic() >= deadline:
                     self.stream.close(); self.stream = None
                     raise PairError('Lock held / 锁已被占用: '+str(self.path)) from exc
                 time.sleep(.02)
+        try:
+            if self.stream.seek(0, 2) == 0:
+                self.stream.write(b'0')
+                self.stream.flush()
+            self.stream.seek(0)
+        except BaseException:
+            stream, self.stream = self.stream, None
+            stream.close()
+            raise
+        return self
 
     def release(self):
         if self.stream:
@@ -1363,6 +1372,26 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                 db.execute('UPDATE runtime SET heartbeat=?,probe_ack=probe WHERE id=1 AND owner=?',(time.time(),owner))
 
     def status(self, *, probe_timeout=0):
+        if not 0 <= probe_timeout <= 30:
+            raise PairError('--probe must be between 0 and 30 / 存活探测须在 0 至 30 秒之间')
+        if not probe_timeout:
+            return self._status_snapshot(0)
+        # 同库只有一个探测字段。覆盖前一窗口的标识会让仍活着的桥被误判为无响应。
+        deadline = time.monotonic() + probe_timeout
+        lock = FileLock(self.directory / 'status-probe.lock', timeout=probe_timeout)
+        try:
+            lock.acquire()
+        except PairError as exc:
+            if not str(exc).startswith('Lock held /'):
+                raise
+            # 排队耗尽预算时不写新标识，也不能沿用另一窗口的回执。
+            return self._status_snapshot(0)
+        try:
+            return self._status_snapshot(max(0, deadline - time.monotonic()))
+        finally:
+            lock.release()
+
+    def _status_snapshot(self, probe_timeout):
         nonce=None
         if probe_timeout:
             nonce=secrets.token_hex(12)
@@ -1370,11 +1399,13 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                 db.execute('UPDATE runtime SET probe=? WHERE id=1',(nonce,))
                 db.execute('UPDATE bridge_workers SET probe=?',(nonce,))
             deadline=time.monotonic()+probe_timeout
-            while time.monotonic()<deadline:
-                with self.transaction() as db:
-                    if db.execute('SELECT probe_ack FROM runtime').fetchone()[0]==nonce or db.execute('SELECT 1 FROM bridge_workers WHERE probe_ack=?',(nonce,)).fetchone():
+            # 每次查询独立读取已提交值。不反复 BEGIN IMMEDIATE 与守护进程争抢写锁。
+            with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro', uri=True,
+                                         isolation_level=None, timeout=probe_timeout)) as reader:
+                while time.monotonic()<deadline:
+                    if reader.execute('SELECT probe_ack FROM runtime').fetchone()[0]==nonce or reader.execute('SELECT 1 FROM bridge_workers WHERE probe_ack=?',(nonce,)).fetchone():
                         break
-                time.sleep(.02)
+                    time.sleep(.02)
         lock=FileLock(self.daemon_lock)
         try:
             lock.acquire();lock.release();held=False
