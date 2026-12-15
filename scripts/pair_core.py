@@ -235,8 +235,12 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             for visible in ('A','B','C','D'):guards.enter_context(FileLock(self.directory/('relay-'+visible+'.lock'),timeout=2))
             guards.enter_context(FileLock(self.directory/'reviewer-process.lock',timeout=2))
             guards.enter_context(FileLock(self.control_lock,timeout=30))
+            # 旧进程可能已持有 Store，不依赖它再次检查版本。锁住检查到迁移的窗口。
+            db.execute('BEGIN IMMEDIATE')
             version=db.execute('PRAGMA user_version').fetchone()[0]
             if version==14:return
+            if version not in (1,2,3,4,5,6,7,8,10,11,12,13):
+                raise PairError('Unsupported schema / 不支持的数据库版本')
             unresolved=self._running(db)
             if unresolved:raise PairError('Legacy delivery unresolved / 请先停止旧派发并对账处理中消息，再升级；原状态未移动')
             if version==13 and (
@@ -250,10 +254,13 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             if os.name=='nt' and not backup_path.startswith('\\\\?\\'):
                 # SQLite 的备份辅助文件也需要扩展路径，备份目录和名称保持不变。
                 backup_path='\\\\?\\UNC\\'+backup_path[2:] if backup_path.startswith('\\\\') else '\\\\?\\'+backup_path
-            with closing(sqlite3.connect(backup_path)) as backup:
-                db.backup(backup)
+            # 持写锁的连接不能直接执行 SQLite backup，另开只读快照。
+            with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True)) as source, closing(sqlite3.connect(backup_path)) as backup:
+                source.backup(backup)
                 if backup.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
                     raise PairError('Migration backup invalid / 迁移备份完整性检查失败')
+            # 早期版本的各级迁移自行管理事务。
+            if version<13:db.commit()
             if version==1:db.executescript(MIGRATION_2)
             if version in (1,2):self._upgrade_accounts(db)
             if version<4:self._upgrade_windows(db)
@@ -265,16 +272,33 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             if version<11:self._upgrade_reviewer_execution(db)
             if version<12:self._upgrade_team(db)
             if version<13:self._upgrade_stages(db)
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             self._upgrade_next(db)
 
     def _upgrade_next(self, db):
         with db:
-            db.execute('BEGIN IMMEDIATE')
+            migrating = db.in_transaction
+            if not migrating:
+                db.execute('BEGIN IMMEDIATE')
             upgrade_recovery_v14(db)
             upgrade_auxiliary_v14(db)
+            if migrating:
+                self._guard_legacy_writers(db)
             if db.execute('PRAGMA foreign_key_check').fetchall():
                 raise PairError('Migration integrity failure / schema 14 外键校验失败')
             db.execute('PRAGMA user_version=14')
+
+    @staticmethod
+    def _guard_legacy_writers(db):
+        """仅旧库迁移需要隔离已打开的旧客户端。连接标记用于版本兼容，不是身份验证。"""
+        tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'").fetchall()
+        for (name,) in tables:
+            quoted = name.replace('"', '""')
+            for op in ('INSERT', 'UPDATE', 'DELETE'):
+                db.execute(f'''CREATE TRIGGER "pair_v14_{op}_{quoted}" BEFORE {op} ON "{quoted}"
+                    WHEN codex_pair_writer_v14() IS NOT 14
+                    BEGIN SELECT RAISE(ABORT, 'Unsupported write schema'); END''')
 
     def _upgrade_handoffs(self, db):
         with db:
@@ -337,6 +361,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
     @contextmanager
     def transaction(self, *, timeout=15):
         connection = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
+        connection.create_function('codex_pair_writer_v14', 0, lambda: 14)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys=ON')
         connection.execute('PRAGMA busy_timeout='+str(int(timeout*1000)))
