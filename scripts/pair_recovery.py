@@ -1115,26 +1115,36 @@ class RecoveryMixin:
     def reconcile_recovery_application(self, member, session, cwd, application_id):
         with self.transaction() as db:
             self._a_actor(db, member, session, cwd)
-            row = db.execute('SELECT * FROM recovery_applications WHERE id=?', (application_id,)).fetchone()
-            if not row or row['state'] not in ('prepared', 'unknown'):
-                fail('Application unavailable / 没有待核验应用记录')
-            policy = self._require_recovery_policy(db, 'patch_application')
-            if row['policy_version'] != policy['version'] or row['authorization_version'] != self._authorization_version(db):
-                fail('Application authorization changed / 应用授权已变化，保留切换门禁')
-            stage = db.execute('SELECT * FROM review_stages WHERE id=?', (row['stage_id'],)).fetchone()
-            if not stage or stage['status'] != 'passed' or stage['digest'] != row['candidate_digest']:
-                fail('Reviewed application changed / 正式审核已失效，保留切换门禁')
-            self._formal_passed_stage(db,row['stage_id'])
-            proof = self._trusted_recovery_evidence('application_reconcile', {'application': dict(row), 'state_digest': self._recovery_state_digest(db)})
-            if not all(proof.facts.get(key) is True for key in ('actual_loaded_digest_matches', 'schema_matches', 'verification_checks_passed', 'original_execution_terminal')):
-                fail('Application still unverified / 实际加载、schema、必要检查或原执行尚未确认')
-            now = time.time()
-            db.execute("UPDATE recovery_applications SET state='applied_and_verified',evidence=?,updated=? WHERE id=?",
-                       (encoded({'receipts': proof.receipts, 'facts': proof.facts}), now, application_id))
-            db.execute("UPDATE recovery_requests SET status='applied_and_verified',updated=? WHERE id=?", (now, row['recovery_id']))
-            self.event(db, 'recovery_application_verified', application=application_id, evidence=proof.receipts)
-            return {'id': application_id, 'state': 'applied_and_verified', 'other_gates_preserved': True,
-                    'business_verdicts_unchanged': True}
+            return self._settle_recovery_application(db, application_id)
+
+    def _settle_recovery_application(self, db, application_id, *, runtime_proof=None):
+        row = db.execute('SELECT * FROM recovery_applications WHERE id=?', (application_id,)).fetchone()
+        if not row or row['state'] not in ('prepared', 'unknown'):
+            fail('Application unavailable / 没有待核验应用记录')
+        policy = self._require_recovery_policy(db, 'patch_application')
+        if row['policy_version'] != policy['version'] or row['authorization_version'] != self._authorization_version(db):
+            fail('Application authorization changed / 应用授权已变化，保留切换门禁')
+        stage = db.execute('SELECT * FROM review_stages WHERE id=?', (row['stage_id'],)).fetchone()
+        if not stage or stage['status'] != 'passed' or stage['digest'] != row['candidate_digest']:
+            fail('Reviewed application changed / 正式审核已失效，保留切换门禁')
+        self._formal_passed_stage(db,row['stage_id'])
+        context = {'application': dict(row), 'state_digest': self._recovery_state_digest(db)}
+        if runtime_proof is None:
+            selected = self._option(db,'runtime_selection_v14')
+            if selected and selected['application'] == application_id:
+                fail('Runtime reconciliation required / 已选择运行副本，须核对原进程和加载记录')
+            proof = self._trusted_recovery_evidence('application_reconcile', context)
+        else:
+            proof = self._accept_recovery_evidence('application_reconcile', context, runtime_proof)
+        if not all(proof.facts.get(key) is True for key in ('actual_loaded_digest_matches', 'schema_matches', 'verification_checks_passed', 'original_execution_terminal')):
+            fail('Application still unverified / 实际加载、schema、必要检查或原执行尚未确认')
+        now = time.time()
+        db.execute("UPDATE recovery_applications SET state='applied_and_verified',evidence=?,updated=? WHERE id=?",
+                   (encoded({'receipts': proof.receipts, 'facts': proof.facts}), now, application_id))
+        db.execute("UPDATE recovery_requests SET status='applied_and_verified',updated=? WHERE id=?", (now, row['recovery_id']))
+        self.event(db, 'recovery_application_verified', application=application_id, evidence=proof.receipts)
+        return {'id': application_id, 'state': 'applied_and_verified', 'other_gates_preserved': True,
+                'business_verdicts_unchanged': True}
 
     def _task_scope_closed(self, db, task_id=None):
         if self._option(db, 'goal_completed', False):

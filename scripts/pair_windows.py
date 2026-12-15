@@ -139,7 +139,7 @@ def portable_join_command(python_executable, invite_path, state_root):
     )
 
 
-def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_start_failed=None):
+def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_start_failed=None,runtime_application=None):
     with FileLock(store.directory/'bridge-start.lock',timeout=10):
         try:from .pair_compatibility import safe_preflight
         except ImportError:from pair_compatibility import safe_preflight
@@ -165,7 +165,9 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
             if path.resolve()!=path.absolute():raise PairError('Redirected log / 日志路径存在重定向')
         try:from .pair_runtime_apply import selected_entry
         except ImportError:from pair_runtime_apply import selected_entry
-        entry=selected_entry(store,cli.__file__)
+        if runtime_application is not None and before_start is None:
+            raise PairError('Runtime launch guard required / 切换启动缺少执行前复核')
+        entry=selected_entry(store,cli.__file__,runtime_application=runtime_application)
         argv=[sys.executable,'-B',str(entry),'daemon','--pair',store.pair_id,
             '--state-root',str(store.state_root),'--json']
         if executable:argv+=['--codex',executable]

@@ -59,8 +59,12 @@ def refresh_manifest(source):
                 raise ValueError('Git 会改写发行字节，请先修正换行或属性：'+relative)
         files[relative]=hashlib.sha256(data).hexdigest()
     path=checked_path(source/MANIFEST_NAME)
-    path.write_text(json.dumps({'schema_version':1,'files':files},ensure_ascii=False,indent=2)+'\n',
-                    encoding='utf-8',newline='\n')
+    data=(json.dumps({'schema_version':1,'files':files},ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    with tempfile.NamedTemporaryFile(dir=source,prefix='.manifest-',delete=False) as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name,path)
     return {'manifest':str(path),'files':package_manifest(source)}
 
 

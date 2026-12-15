@@ -1,6 +1,8 @@
 # codex-pair
 
-> **2.0.0-rc.3 本地候选包**。仅供隔离验证，`formal=false / needs_validation`。真实双账号尚未验收。原有 8 个未关闭范围见[历史预发行说明](references/pre-release-20261110.md)。
+> **2.0.0-rc.4 本地候选包**。仅供隔离验证，`formal=false / needs_validation`。真实双账号尚未验收。原有 8 个未关闭范围见[历史预发行说明](references/pre-release-20261110.md)。
+
+运行副本切换中断时，先核对原启动记录和实际加载的进程。普通消息桥入口不会重新启动尚未核验的副本。切换结果和旧桥退出流程的完成状态在同一事务中保存。备份先写到独立暂存文件，校验后再发布，保留已存在的目标文件。
 
 等待派发的任务每满一分钟增加一个排序点，上限 100。未满分时，同分任务优先处理能解除更多直接依赖的工作。满分后按登记顺序排队。加分只影响本次排序，原优先级、任务归属、资源和审批限制保持不变。
 
@@ -32,7 +34,9 @@
 
 ## 安装与更新
 
-核对同目录 `SHA256SUMS.txt` 后解压候选 ZIP。进入解压后的 `codex-pair` 目录。下例只安装到新建的临时目录，不覆盖日常使用的技能。
+核对同目录 `SHA256SUMS.txt` 后解压候选 ZIP。进入解压后的 `codex-pair` 目录，执行 `python -B scripts/install_skill.py --verify-only`。返回 `verified=true` 且退出码为 0 时，清单内的文件摘要与本地内容一致。此命令不安装技能，也不检验来源身份。
+
+需要试装时再运行下例。它只安装到新建的临时目录，不覆盖日常使用的技能。
 
 ```powershell
 $pairAccountRoot = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString())) -ErrorAction Stop).FullName

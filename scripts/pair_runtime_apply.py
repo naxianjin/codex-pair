@@ -74,7 +74,8 @@ def launch_selected(store,application_id,executable,generation):
                 value['state']='selected';value['last_start']='popen_failed_no_child';store._put(db,SELECTION,value)
                 store.event(db,'runtime_launch_not_started',application=application_id)
     result=bridge(store,SimpleNamespace(__file__=str(Path(selected['root'])/'scripts'/'pair.py')),executable,
-        before_start=lambda:launch_guard(store,application_id,generation),on_started=started,on_start_failed=not_started)
+        before_start=lambda:launch_guard(store,application_id,generation),on_started=started,on_start_failed=not_started,
+        runtime_application=application_id)
     return {'state':'switch_started','bridge':result,'next':'reconcile-runtime-application','installed_profiles_changed':False}
 
 
@@ -85,9 +86,10 @@ def verify_cli(store,executable):
     if not trusted or file_identity(executable)!=trusted['file']:fail('Runtime CLI differs / 本次CLI与原A已核验可执行文件不一致')
 
 
-def selected_entry(store,default):
+def selected_entry(store,default,*,runtime_application=None):
     selection=store.setting(SELECTION)
     if not selection:
+        if runtime_application is not None:fail('Runtime selection missing')
         entry=Path(default).resolve()
         # 默认入口也要在创建进程前核对发行清单。子进程加载时仍需再次核对。
         root=entry.parent.parent
@@ -99,10 +101,17 @@ def selected_entry(store,default):
             fail('Bridge entry missing / 消息桥入口未登记在发行清单中')
         return entry
     root=Path(selection['root'])
-    if digest(package_manifest(root))!=selection['manifest_digest']:fail('Selected runtime changed / 固定运行副本变化，保留切换门禁')
+    manifest=package_manifest(root)
+    if 'scripts/pair.py' not in manifest or digest(manifest)!=selection['manifest_digest']:fail('Selected runtime changed / 固定运行副本变化，保留切换门禁')
     with store.transaction() as db:
         row=db.execute('SELECT state,plan FROM recovery_applications WHERE id=?',(selection['application'],)).fetchone()
         if not row or row['state'] not in ('prepared','unknown','applied_and_verified') or json.loads(row['plan'])['new_runtime_digest']!=selection['manifest_digest']:fail('Selected runtime not authorized')
+        if runtime_application is None:
+            if row['state']!='applied_and_verified':
+                fail('Runtime switch pending / 副本切换尚未核验，请核对原启动记录，勿重复启动')
+        elif (runtime_application!=selection['application'] or row['state']!='prepared'
+              or selection.get('state')!='selected'):
+            fail('Runtime launch already attempted / 只核对原进程，不重放')
     return root/'scripts'/'pair.py'
 
 
@@ -112,8 +121,7 @@ def drain_requested(store):
         if not request:return False
         runtime=db.execute('SELECT owner FROM runtime WHERE id=1').fetchone()
         if runtime['owner']!=request['old']['owner']:return False
-        if store._recovery_unresolved(db):return False
-        if db.execute("SELECT 1 FROM auxiliary_executions WHERE state IN ('reserved','starting','running','unknown')").fetchone():return False
+        if store._runtime_unresolved(db):return False
         return request.get('state')=='draining'
 
 
@@ -150,6 +158,30 @@ class ApplicationAdapter:
     def verify(self,kind,context):
         if context['application']['id']!=self.application or context['state_digest']!=self.state_digest:fail('Application evidence changed')
         return VerifiedRecoveryEvidence(kind,digest(context),tuple(self.receipts),self.facts)
+
+
+def _publish_new_file(temporary,target):
+    """同目录发布已核验的文件，不覆盖并发出现的目标。"""
+    if os.name=='nt':
+        temporary.rename(target)
+    else:
+        os.link(temporary,target)
+        temporary.unlink()
+
+
+def _write_runtime_backup(source,backup):
+    # 崩溃时只会留下独立暂存文件，不会让不完整的备份占据计划路径。
+    temporary=checked_path(backup.with_name(backup.name+'.partial-'+uuid.uuid4().hex))
+    with temporary.open('xb'):
+        pass
+    with closing(sqlite3.connect(source)) as source_db,closing(sqlite3.connect(temporary)) as target_db:
+        source_db.backup(target_db)
+        if target_db.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or target_db.execute('PRAGMA user_version').fetchone()[0]!=14:
+            fail('Runtime backup verification failed')
+        # 使用单文件备份，避免将临时 WAL 留在发布路径外。
+        if target_db.execute('PRAGMA journal_mode=DELETE').fetchone()[0]!='delete':
+            fail('Runtime backup journal still active')
+    _publish_new_file(temporary,backup)
 
 
 class RuntimeApplyMixin:
@@ -223,13 +255,13 @@ class RuntimeApplyMixin:
                 destination.mkdir(exist_ok=True)
                 for relative,checksum in manifest.items():
                     target=checked_path(destination/relative);target.parent.mkdir(parents=True,exist_ok=True)
-                    temporary=checked_path(target.with_name(target.name+'.copy-'+application_id))
                     if target.exists():
                         if hashlib.sha256(target.read_bytes()).hexdigest()!=checksum:fail('Owned copy file changed / 不覆盖已复制文件')
                         continue
-                    with temporary.open('wb') as output:output.write(checked_path(source/relative).read_bytes());output.flush();os.fsync(output.fileno())
+                    temporary=checked_path(target.with_name(target.name+'.copy-'+uuid.uuid4().hex))
+                    with temporary.open('xb') as output:output.write(checked_path(source/relative).read_bytes());output.flush();os.fsync(output.fileno())
                     if hashlib.sha256(temporary.read_bytes()).hexdigest()!=checksum:fail('Copied file digest mismatch')
-                    os.replace(temporary,target)
+                    _publish_new_file(temporary,target)
                 if package_manifest(destination)!=manifest:fail('Copied runtime differs')
                 saved_copy=self.setting('runtime_copy:'+application_id)
                 if backup.exists():
@@ -239,9 +271,7 @@ class RuntimeApplyMixin:
                         saved=target_db.execute('SELECT request_digest FROM recovery_applications WHERE id=?',(application_id,)).fetchone()
                         if not saved or saved[0]!=row['request_digest'] or target_db.execute('SELECT id FROM collaborations').fetchone()[0]!=self.pair_id:fail('Runtime backup identity differs')
                 else:
-                    with closing(sqlite3.connect(self.path)) as source_db,closing(sqlite3.connect(backup)) as target_db:
-                        source_db.backup(target_db)
-                        if target_db.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or target_db.execute('PRAGMA user_version').fetchone()[0]!=14:fail('Runtime backup verification failed')
+                    _write_runtime_backup(self.path,backup)
                 copied={'destination':str(destination),'manifest_digest':digest(manifest),'backup':str(backup),
                     'backup_digest':hashlib.sha256(backup.read_bytes()).hexdigest(),'old_exit_proven':True}
                 with self.transaction() as db:
@@ -270,22 +300,32 @@ class RuntimeApplyMixin:
             self._a_actor(db,member,session,cwd)
             row=db.execute('SELECT * FROM recovery_applications WHERE id=?',(application_id,)).fetchone()
             if not row:fail('Application missing')
-            self._formal_passed_stage(db,row['stage_id'])
             plan=json.loads(row['plan']);selection=self._option(db,SELECTION);loaded=self._option(db,'runtime_loaded_v14');copy=self._option(db,'runtime_copy:'+application_id)
             if not selection or selection['application']!=application_id or not loaded or loaded['application']!=application_id or not copy:fail('New runtime loading unconfirmed')
+            drain=self._option(db,'runtime_drain_v14')
+            if (not drain or drain['application']!=application_id or drain['state']!='draining'
+                    or selection['state']!='launching' or loaded['root']!=selection['root']
+                    or copy['destination']!=selection['root']
+                    or copy['manifest_digest']!=selection['manifest_digest']):
+                fail('Runtime selection changed / 切换记录与加载副本不一致')
             actual=process_identity(loaded['process']['pid'])
             try:from .pair_watchdog import _same_process
             except ImportError:from pair_watchdog import _same_process
+            if 'process' in selection and (not isinstance(selection['process'],dict)
+                    or not {'pid','created','image'}<=selection['process'].keys()
+                    or not _same_process(actual,selection['process'])):
+                fail('Runtime process changed / 加载进程与启动回执不一致')
             if not _same_process(actual,loaded['process']) or loaded['owner']!=status['runtime']['owner'] or not status['runtime']['probe_confirmed']:fail('New runtime probe unconfirmed')
             exact=loaded['nonce']==selection['nonce'] and loaded['manifest_digest']==plan['new_runtime_digest'] and digest(package_manifest(Path(selection['root'])))==plan['new_runtime_digest']
             schema=db.execute('PRAGMA user_version').fetchone()[0]==14 and db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
-            old=self._option(db,'runtime_drain_v14')['old']
+            old=drain['old']
             terminal=_exit_proven(process_identity(old['process']['pid']),old['process'])
             facts={'actual_loaded_digest_matches':exact,'schema_matches':schema,'original_execution_terminal':terminal,
                 'verification_checks_passed':exact and schema and terminal and bool(loaded['modules']) and plan['verification_contract']==CHECK_CONTRACT}
-            state_digest=self._recovery_state_digest(db)
-        self._recovery_evidence_adapter=ApplicationAdapter(application_id,state_digest,facts,['runtime-loaded:'+digest(loaded),'runtime-probe:'+status['runtime']['probe_ack']])
-        result=self.reconcile_recovery_application(member,session,cwd,application_id)
-        with self.transaction() as db:
-            drain=self._option(db,'runtime_drain_v14');drain['state']='complete';self._put(db,'runtime_drain_v14',drain)
+            context={'application':dict(row),'state_digest':self._recovery_state_digest(db)}
+            adapter=ApplicationAdapter(application_id,context['state_digest'],facts,
+                ['runtime-loaded:'+digest(loaded),'runtime-probe:'+status['runtime']['probe_ack']])
+            proof=adapter.verify('application_reconcile',context)
+            result=self._settle_recovery_application(db,application_id,runtime_proof=proof)
+            drain['state']='complete';self._put(db,'runtime_drain_v14',drain)
         return dict(result,check_contract=CHECK_CONTRACT,checks=CHECKS,watchdog_requires_reconfigure=True)

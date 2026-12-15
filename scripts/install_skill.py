@@ -176,8 +176,19 @@ def install_skill(source: str, homes: list[str]) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", default=str(Path(__file__).resolve().parent.parent))
-    parser.add_argument("--home", required=True, action="append")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--home", action="append", help="明确指定要安装的账号目录，可重复指定")
+    action.add_argument("--verify-only", action="store_true", help="仅检查发行清单和文件摘要，不写入账号目录")
     args = parser.parse_args()
+    if args.verify_only:
+        try:
+            files = package_manifest(Path(args.source))
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"verified": False, "installed": False, "error": str(exc)}, ensure_ascii=True))
+            return 1
+        print(json.dumps({"verified": True, "installed": False, "files": len(files),
+                          "manifest_sha256": files[MANIFEST_NAME]}))
+        return 0
     print(json.dumps(install_skill(args.source, args.home), ensure_ascii=False, indent=2))
     return 0
 
