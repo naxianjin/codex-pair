@@ -38,6 +38,23 @@ class LocalTests(unittest.TestCase):
     setUp = test_core.CoreTests.setUp
     tearDown = test_core.CoreTests.tearDown
 
+    def test_overview_shortcut_is_readonly_and_explains_pause(self):
+        self.store.control('paused')
+        self.store.assign('one','暂停期间等待','B',['src/'])
+        before=self.store.path.read_bytes()
+        args=['--pair','test','--state-root',str(self.store.state_root)]
+        with patch.object(pair.Store,'__init__',side_effect=AssertionError('opened store')):
+            short=pair.execute(pair.build_parser().parse_args(['overview']+args))
+            full=pair.execute(pair.build_parser().parse_args(['doctor','--overview']+args))
+        self.assertEqual(short,full)
+        self.assertIn('核对用户暂停',render_overview(short))
+        self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_missing_inputs_have_actionable_examples(self):
+        for command,hint in [('start','--goal'),('accept','--invite'),('overview','--state-root')]:
+            with self.subTest(command=command),self.assertRaisesRegex(pair.PairError,hint):
+                pair.execute(pair.build_parser().parse_args([command]))
+
     def test_overview_busy_and_compact_body(self):
         self.store.assign('one','标题','B',['lib/'],body='private-task-text')
         msg = self.store.message(self.store.status()['messages'][0]['id'])

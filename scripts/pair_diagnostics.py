@@ -233,16 +233,33 @@ def overview_from_snapshot(db, state):
 
 def render_overview(data):
     pair = data['pair']
-    lines = [f"{pair['id']}  {pair['status']}  只读快照，未探测实时连接",
-             "成员  记录在线  已核验  额度剩余  观测 token  负载  活动任务"]
+    lines = [f"{pair['id']}  {pair['status']}  只读快照，未探测实时连接"]
     for row in data['members']:
         quota = f"{row['remaining']}%" if row['reliability']=='fresh' and row['remaining'] is not None else '未知'
         load = '-' if row['load'] is None else f"{row['load']:.2f}"
         tokens = '-' if row['observed_tokens'] is None else row['observed_tokens']
-        lines.append(f"{row['id']}     {bool(row['online'])}     {bool(row['verified'])}     {quota}     {tokens}     {load}  {','.join(row['active']) or '-'}")
+        lines.append(f"{row['id']}  {'记录在线' if row['online'] else '未记录在线'}  "
+                     f"{'已核验' if row['verified'] else '未核验'}  额度剩余 {quota}  "
+                     f"观测 token {tokens}  负载 {load}  活动任务 {','.join(row['active']) or '-'}")
     for label,key in [('任务','tasks'),('阶段','stages')]:
         lines.append(label+'  '+('  '.join(f'{k}={v}' for k,v in data[key].items()) or '无'))
-    lines.append(f"待核对执行 {data['unresolved']}  未结审批 {data['approvals']}  阻塞项 "+(', '.join(data['blockers']) or '无'))
+    lines.append(f"待核对执行 {data['unresolved']}  未结审批 {data['approvals']}  阻塞项 {len(data['blockers'])}")
+    hints = {
+        'EXECUTION_UNRESOLVED':'先核对原回合和工作区，不要重复派发',
+        'APPROVAL_UNRESOLVED':'核对原审批的决定和执行回执',
+        'CLI_COMPATIBILITY_UNVERIFIED':'核对原窗口绑定和 CLI 预检记录',
+        'USER_PAUSED_OR_STOPPED':'核对用户暂停、停止或目标完成状态',
+        'MEMBER_REVIEW_BACKLOG_LIMIT':'待审任务已满，先处理已有交付',
+        'STAGE_REVIEW_BACKLOG_LIMIT':'待审阶段已满，先核对阶段进度',
+        'ACTOR_UNAVAILABLE':'核对成员身份、能力及独立性',
+        'DEPENDENCY_UNSATISFIED':'核对前置任务的交付、审核和整合',
+        'QUOTA_UNAVAILABLE':'检查成员及共享额度池的限制',
+        'RESOURCE_OCCUPIED':'等待共享资源释放',
+        'WORKSPACE_OCCUPIED':'核对工作树上仍在处理的任务',
+        'CHECKPOINT_RECOVERY_PENDING':'先核对并读取检查点',
+        'CHECK_CONTRACT_MISSING':'核对任务的必要检查约定'}
+    for code in data['blockers']:
+        lines.append(f"  {code}  {hints.get(code,'用 doctor 核对详情')}")
     return '\n'.join(lines)
 
 

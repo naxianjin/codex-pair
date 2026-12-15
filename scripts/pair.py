@@ -34,6 +34,10 @@ except ImportError:
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
+        action=self.prog.rsplit(' ',1)[-1]
+        if 'required' in message and action in ('start','accept'):
+            example='start --goal "协作目标"' if action=='start' else 'accept --invite "邀请文件路径"'
+            message+=' / 缺少必填参数。用法示例  '+example
         raise PairError(message)
 
 
@@ -45,10 +49,13 @@ def build_parser():
     common.add_argument('--state-root',default=argparse.SUPPRESS,help='共享状态根目录，协作目录为该路径/<ID>；与账号目录独立')
     common.add_argument('--member-codex-home',default=argparse.SUPPRESS,help='成员实际账号目录，默认当前 CODEX_HOME')
     common.add_argument('--codex',default=argparse.SUPPRESS,help='Codex 可执行文件路径')
-    parser=Parser(description='最多四个可见Codex CLI及一个独立隐藏审核者',parents=[common])
-    commands=parser.add_subparsers(dest='command',required=True)
+    parser=Parser(description='Codex Pair 2.0 候选版 · 仅使用已打开的 CLI 窗口',parents=[common],
+                  usage='%(prog)s [通用选项] 命令 [参数]',
+                  epilog='在项目目录用 start --goal "协作目标" 发起。其他窗口按邀请加入。用 overview 查看只读状态。')
+    commands=parser.add_subparsers(dest='command',required=True,prog=parser.prog)
     def command(name,help_text):
         return commands.add_parser(name,help=help_text,parents=[common])
+    command('overview','只读查看全队状态，等同于 doctor --overview，须指定 --pair 和 --state-root')
     cmd=command('plan-work','离线预排未派发工作，不读写协作状态')
     group=cmd.add_mutually_exclusive_group(required=True)
     group.add_argument('--input-file')
@@ -62,6 +69,7 @@ def build_parser():
         cmd.add_argument('--session',default=os.environ.get('CODEX_THREAD_ID'),help='成员绑定的完整会话 UUID')
         cmd.add_argument('--worktree',default=str(Path.cwd()),help='必须与当前实际工作目录一致')
     cmd=command('start','由当前已打开窗口发起，生成给另一窗口的邀请并启动本地桥')
+    cmd.epilog='在项目目录执行 %(prog)s --goal "协作目标"。把输出的 join_instruction 交给已打开的 B 窗口，无需重复发起。'
     cmd.add_argument('--project',help='目标仓库；默认当前目录所在仓库')
     cmd.add_argument('--delivery-mode',choices=['auto','manual'],default='auto')
     cmd.add_argument('--resume-pair',help='明确恢复旧协作并保留原数据库角色')
@@ -603,12 +611,13 @@ def execute(args):
         try:from .pair_balance import plan_work
         except ImportError:from pair_balance import plan_work
         return plan_work(read_json(args.input_file))
-    if args.command in ('doctor','diagnose-blockers'):
+    if args.command in ('doctor','diagnose-blockers','overview'):
         try:from .pair_diagnostics import diagnose
         except ImportError:from pair_diagnostics import diagnose
         if not getattr(args,'pair',None) or not getattr(args,'state_root',None):
-            raise PairError('Explicit state required / 只读诊断须显式指定 --pair 和 --state-root')
-        return diagnose(args.state_root,args.pair,task_id=args.task,overview=getattr(args,'overview',False))
+            raise PairError('Explicit state required / 请从发起结果复制协作 ID 和状态根目录，补上 --pair ID --state-root "目录"')
+        return diagnose(args.state_root,args.pair,task_id=getattr(args,'task',None),
+                        overview=args.command=='overview' or getattr(args,'overview',False))
     if args.command in ('start','accept','bridge'):
         try:from . import pair_windows
         except ImportError:import pair_windows
@@ -845,7 +854,7 @@ def main(argv=None):
         result=execute(args)
         if getattr(args,'json',False):
             print(json.dumps({'ok':True,'result':result},ensure_ascii=False))
-        elif getattr(args,'overview',False):
+        elif args.command=='overview' or getattr(args,'overview',False):
             try:from .pair_diagnostics import render_overview
             except ImportError:from pair_diagnostics import render_overview
             print(render_overview(result))

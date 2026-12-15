@@ -105,10 +105,12 @@ def install_skill(source: str, homes: list[str]) -> dict:
     source_path = checked_path(source).resolve(strict=True)
     targets = []
     for home in homes:
-        home_path = native_path(home).resolve(strict=True)
+        home_path = checked_path(home).resolve(strict=True)
         if not home_path.is_dir():
             raise ValueError(f"账号目录不存在：{home}")
         target = checked_path(home_path / "skills" / "codex-pair")
+        if path_stat(target) is not None and not target.is_dir():
+            raise ValueError(f"安装目标已被普通文件占用，保留原文件：{target}")
         checked_path(home_path / 'codex-pair-skill-backups')
         if target == source_path or target.is_relative_to(source_path) or source_path.is_relative_to(target):
             raise ValueError(f"安装目标含重定向或与源目录相同：{target}")
@@ -127,6 +129,8 @@ def install_skill(source: str, homes: list[str]) -> dict:
         try:
             stage = Path(tempfile.mkdtemp(prefix=".codex-pair-install-", dir=target.parent))
             original = path_stat(checked_path(target))
+            if original and not stat.S_ISDIR(original.st_mode):
+                raise ValueError("安装目标已变为非目录，拒绝替换")
             for relative in manifest:
                 destination = stage / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)

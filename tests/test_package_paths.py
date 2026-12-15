@@ -214,6 +214,16 @@ class PackagePathTests(unittest.TestCase):
             install.install_skill(str(self.source),[str(other)])
         self.assertEqual((target/'user.md').read_bytes(),b'concurrent user target')
 
+    def test_install_refuses_file_instead_of_directory_before_any_target_changes(self):
+        first,old=self.home()
+        target=self.root/'second/skills/codex-pair'
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'user file')
+        with self.assertRaisesRegex(ValueError,'普通文件'):
+            install.install_skill(str(self.source),[str(first),str(target.parent.parent)])
+        self.assertEqual(target.read_bytes(),b'user file')
+        self.assertEqual((old/'SKILL.md').read_bytes(),b'old skill')
+
     @unittest.skipUnless(os.name=='nt','Windows junction behavior')
     def test_real_junction_source_target_backup_and_output_rejected(self):
         real=self.root/'real';real.mkdir();(real/'marker.md').write_bytes(b'untouched')
@@ -230,6 +240,8 @@ class PackagePathTests(unittest.TestCase):
         with self.assertRaises(ValueError):install.package_manifest(source)
         root_link=self.root/'source-root-link';junction(root_link)
         with self.assertRaises(ValueError):install.package_manifest(root_link)
+        with self.assertRaises(ValueError):install.install_skill(str(self.source),[str(root_link)])
+        self.assertFalse((real/'skills').exists())
         home=self.root/'redirect-home';(home/'skills').mkdir(parents=True)
         junction(home/'skills/codex-pair')
         with self.assertRaises(ValueError):install.install_skill(str(self.source),[str(home)])
