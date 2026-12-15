@@ -149,9 +149,11 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
                            metadata_only=True,track_producer=True) as observer:
                 safe_preflight(store,executable,observers={original['id']:observer})
         else:safe_preflight(store,executable)
-        status=store.status(probe_timeout=.3)
+        status=store.status()
         if status['runtime']['lock_held']:
-            if not status['runtime']['probe_confirmed']:
+            # 心跳间隔还包含对账与调度耗时。等待同一个探测回执，不用旧心跳代替。
+            status=store.status(probe_timeout=2)
+            if not status['runtime']['lock_held'] or not status['runtime']['probe_confirmed']:
                 raise PairError('Bridge not responding / 已有消息桥占锁但未响应探测，不抢占或重复启动')
             return {'running':True,'pid':status['runtime']['pid'],'reused':True}
         if any(r['lock_held'] for r in status['relays']):
@@ -189,7 +191,12 @@ def bridge(store, cli, executable=None, *, before_start=None,on_started=None,on_
             if code is not None:
                 raise PairError(f'Bridge exited / 消息桥启动后退出，退出码 {code}，'
                                 f'结构化错误见 {stdout_path}，标准错误见 {stderr_path}')
-            if store.status(probe_timeout=.2)['runtime']['probe_confirmed']:
+            # 不在守护循环的默认休眠间隔内反复覆盖探测标识。
+            remaining=deadline-time.monotonic()
+            if remaining<=0:break
+            runtime=store.status(probe_timeout=min(2,remaining))['runtime']
+            if (runtime['probe_confirmed'] and runtime['lock_held']
+                    and runtime['pid']==process.pid and process.poll() is None):
                 return {'running':True,'pid':process.pid,'reused':False,'stdout':str(stdout_path),'stderr':str(stderr_path)}
         raise PairError('Bridge startup unconfirmed / 消息桥存活尚未确认，保留进程与日志，禁止重复启动')
 

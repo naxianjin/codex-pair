@@ -2,6 +2,9 @@
 
 
 def remove_team_extensions(db):
+    # schema 14 的写入触发器也不属于旧结构，旧版升级脚本没有这个连接标记。
+    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'pair_v14_*'").fetchall():
+        db.execute('DROP TRIGGER "' + name.replace('"', '""') + '"')
     # 新建协作专用的用量记录不属于旧版结构。
     db.execute('DROP INDEX IF EXISTS workload_task_binding')
     db.execute('DROP TABLE IF EXISTS workload_turns')

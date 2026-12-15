@@ -227,8 +227,8 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
     def _upgrade(self):
         with closing(sqlite3.connect(self.path)) as db:
             version=db.execute('PRAGMA user_version').fetchone()[0]
-        if version==14:return
-        if version not in (1,2,3,4,5,6,7,8,10,11,12,13):raise PairError('Unsupported schema / 不支持的数据库版本')
+            if version==14 and not self._missing_writer_guards(db):return
+        if version not in (1,2,3,4,5,6,7,8,10,11,12,13,14):raise PairError('Unsupported schema / 不支持的数据库版本')
         with ExitStack() as guards,closing(sqlite3.connect(self.path)) as db:
             db.row_factory=sqlite3.Row
             guards.enter_context(FileLock(self.daemon_lock,timeout=2))
@@ -238,27 +238,36 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             # 旧进程可能已持有 Store，不依赖它再次检查版本。锁住检查到迁移的窗口。
             db.execute('BEGIN IMMEDIATE')
             version=db.execute('PRAGMA user_version').fetchone()[0]
-            if version==14:return
-            if version not in (1,2,3,4,5,6,7,8,10,11,12,13):
+            if version==14 and not self._missing_writer_guards(db):return
+            if version not in (1,2,3,4,5,6,7,8,10,11,12,13,14):
                 raise PairError('Unsupported schema / 不支持的数据库版本')
             unresolved=self._running(db)
             if unresolved:raise PairError('Legacy delivery unresolved / 请先停止旧派发并对账处理中消息，再升级；原状态未移动')
-            if version==13 and (
+            if version==14 and (self._auxiliary_active(db) or db.execute(
+                    "SELECT 1 FROM recovery_requests WHERE status IN ('claimed','running','report_submitted','unknown')").fetchone()):
+                raise PairError('Unresolved schema 14 execution / 请先用原版本核对辅助审核和恢复执行')
+            if version>=13 and (
                     db.execute("SELECT 1 FROM reviewer_runtime WHERE state IN ('starting','running','unknown') OR owner IS NOT NULL").fetchone()
                     or db.execute("SELECT 1 FROM review_stages WHERE status='running'").fetchone()
                     or db.execute("SELECT 1 FROM managed_permissions WHERE status IN ('pending','allowed','granted','unknown')").fetchone()
                     or db.execute("SELECT 1 FROM approval_requests WHERE status IN ('pending','allowed','granted','unknown')").fetchone()
                     or db.execute("SELECT 1 FROM execution_requests WHERE status IN ('running','unknown')").fetchone()):
                 raise PairError('Legacy execution unresolved / 旧审核、协助执行或审批尚未对账，原状态未迁移')
-            backup_path=str(self.directory/('schema-v%d-%s.backup.sqlite3'%(version,time.time_ns())))
+            backup_path=str(self.directory/('schema-v%d-%s.backup.sqlite3'%(version,secrets.token_hex(8))))
             if os.name=='nt' and not backup_path.startswith('\\\\?\\'):
                 # SQLite 的备份辅助文件也需要扩展路径，备份目录和名称保持不变。
                 backup_path='\\\\?\\UNC\\'+backup_path[2:] if backup_path.startswith('\\\\') else '\\\\?\\'+backup_path
             # 持写锁的连接不能直接执行 SQLite backup，另开只读快照。
+            with open(backup_path, 'xb'):
+                pass
             with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True)) as source, closing(sqlite3.connect(backup_path)) as backup:
                 source.backup(backup)
                 if backup.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
                     raise PairError('Migration backup invalid / 迁移备份完整性检查失败')
+            if version==14:
+                self._guard_legacy_writers(db)
+                db.commit()
+                return
             # 早期版本的各级迁移自行管理事务。
             if version<13:db.commit()
             if version==1:db.executescript(MIGRATION_2)
@@ -278,27 +287,38 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
 
     def _upgrade_next(self, db):
         with db:
-            migrating = db.in_transaction
-            if not migrating:
+            if not db.in_transaction:
                 db.execute('BEGIN IMMEDIATE')
             upgrade_recovery_v14(db)
             upgrade_auxiliary_v14(db)
-            if migrating:
-                self._guard_legacy_writers(db)
+            self._guard_legacy_writers(db)
             if db.execute('PRAGMA foreign_key_check').fetchall():
                 raise PairError('Migration integrity failure / schema 14 外键校验失败')
             db.execute('PRAGMA user_version=14')
 
     @staticmethod
-    def _guard_legacy_writers(db):
-        """仅旧库迁移需要隔离已打开的旧客户端。连接标记用于版本兼容，不是身份验证。"""
+    def _missing_writer_guards(db):
+        """复用 RC5 已安装的定义，保留并拒绝覆盖同名异义触发器。"""
+        existing = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'pair_v14_*'"))
+        missing = []
         tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'").fetchall()
         for (name,) in tables:
             quoted = name.replace('"', '""')
             for op in ('INSERT', 'UPDATE', 'DELETE'):
-                db.execute(f'''CREATE TRIGGER "pair_v14_{op}_{quoted}" BEFORE {op} ON "{quoted}"
+                key = f'pair_v14_{op}_{name}'
+                sql = f'''CREATE TRIGGER "pair_v14_{op}_{quoted}" BEFORE {op} ON "{quoted}"
                     WHEN codex_pair_writer_v14() IS NOT 14
-                    BEGIN SELECT RAISE(ABORT, 'Unsupported write schema'); END''')
+                    BEGIN SELECT RAISE(ABORT, 'Unsupported write schema'); END'''
+                if key not in existing:
+                    missing.append(sql)
+                elif existing[key] != sql:
+                    raise PairError('Writer guard conflict / 写入保护定义冲突，请先核对数据库')
+        return missing
+
+    @staticmethod
+    def _guard_legacy_writers(db):
+        for statement in Store._missing_writer_guards(db):
+            db.execute(statement)
 
     def _upgrade_handoffs(self, db):
         with db:
@@ -395,6 +415,13 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
         if state_root is None and store.directory.is_relative_to(Path(project)):
             raise PairError('State must be outside the project / 状态库必须位于项目仓库之外')
         store.directory.mkdir(parents=True, exist_ok=True)
+        if store.path.is_file():
+            with closing(sqlite3.connect(store.path)) as prior:
+                if prior.execute('PRAGMA user_version').fetchone()[0]==14:
+                    row=prior.execute('SELECT id,project,base_commit FROM collaborations').fetchone()
+                    if row and row!=(pair_id,project,base_commit):
+                        raise PairError('Existing pair differs / 已有协作的项目或基准不同，拒绝覆盖')
+                    store._upgrade()
         with FileLock(store.control_lock, timeout=15):
             db = sqlite3.connect(store.path)
             try:
@@ -431,6 +458,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
                                (pair_id, project, base_commit, 'running', time.time()))
                     store.event(db, 'initialized', project=project, base_commit=base_commit)
                     pair_balance.initialize_totals(db)
+                    store._guard_legacy_writers(db)
                     db.execute("INSERT OR REPLACE INTO pair_settings VALUES('scheduling_policy','\"quota-balanced\"')")
         return store
 

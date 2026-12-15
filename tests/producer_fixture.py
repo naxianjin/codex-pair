@@ -14,6 +14,7 @@ def install(test, path, version='0.163.0', *, stage_id=None):
     file=producer.file_identity(exe)
     process={'pid':999,'created':888,'path':file['path']}
     with closing(sqlite3.connect(path)) as db:
+        db.create_function('codex_pair_writer_v14', 0, lambda: 14)
         db.row_factory=sqlite3.Row
         runtime=db.execute('SELECT * FROM reviewer_runtime').fetchone()
         stage=(db.execute('SELECT * FROM review_stages WHERE id=?',(stage_id,)).fetchone() if stage_id else
