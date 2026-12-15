@@ -107,6 +107,9 @@ class RecoveryGraphMixin:
                     stable=source_stable_id;source=previous['origin']
                 else:
                     if not imported or imported['repair_task']!=repair_task:fail('Verified history import required')
+                    # 新协作的受阻任务可重新编号，原问题的根因不能随之改变。
+                    if imported['origin']['cause_key']!=cause_key:
+                        fail('Original problem identity must be preserved / 不同根因须单独登记，不能借用旧问题的累计轮次')
                     stable=source_stable_id;source=imported['origin']
             value={'id':stable,'repair_task':repair_task,**scope,'cause_key':cause_key,'origin':source,
                    'evidence':evidence,'state':'active','actor_session':actor['session_uuid']}

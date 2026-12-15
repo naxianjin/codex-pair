@@ -172,6 +172,12 @@ class ApprovalMixin:
             takeover=member==row['owner']==row['sender'] and row['state']=='pending'
             if state=='adopted' and not takeover and (member!=row['sender'] or row['state'] not in ('answered','adopted')):fail('Answer required / 原提问方确认采用回答；接管者可记录自己接管后的决定')
             if state=='needs_user' and member!=row['owner']:fail('Reviewer required / 仅当前回答方可转交用户')
+            if state=='needs_user':
+                # 并发重试和自动停止循环共用原问题，保留第一次通知的依据。
+                if row['state']=='needs_user':
+                    return {'question':question,'state':state,'notify_user':False,'duplicate':True}
+                if row['state'] not in ('pending','answered'):
+                    fail('Question already resolved / 已处理的问题不能再次转交用户')
             db.execute('UPDATE delegation_questions SET state=?,reason=?,updated=? WHERE id=?',(state,reason,time.time(),question))
             self.event(db,'question_outcome',question=question,state=state,reason=reason,notify_user=state=='needs_user')
             return {'question':question,'state':state,'notify_user':state=='needs_user'}

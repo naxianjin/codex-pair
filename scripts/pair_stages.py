@@ -338,8 +338,11 @@ class StageMixin:
                 task=db.execute('SELECT * FROM tasks WHERE id=?',(stage['task_id'],)).fetchone()
                 paths.extend(json.loads(task['allowed_paths']))
                 if not db.execute("SELECT 1 FROM integrations WHERE task_id=? AND status='completed'",(task['id'],)).fetchone():fail('Source not integrated / 来源提交未在登记整合中完成')
-            own=json.loads(self._member(db,member)['proof'])
-            contributors.append({'member':member,'provider':own.get('modelProvider'),'model':own.get('model'),'role':'integration/conflict-resolution'})
+            integrator=self._member(db,member)
+            own=json.loads(integrator['proof'])
+            contributors.append({'member':member,'provider':own.get('modelProvider'),'model':own.get('model'),
+                                 'session_uuid':integrator['session_uuid'],'binding_version':integrator['binding_version'],
+                                 'role':'integration/conflict-resolution'})
             key='integration-'+digest({'sources':sorted(sources),'artifact':artifact})[:24]
             exists=db.execute('SELECT id FROM tasks WHERE id=?',(key,)).fetchone()
             if not exists:
