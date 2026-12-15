@@ -51,7 +51,7 @@ def handle_tool(directory, expected, params, *, observer_factory=AppServer):
             'detail': 'Current receipts unavailable; preserve needs_validation; do not guess IDs'})}]}
 
 
-def current_binding(directory, expected):
+def current_binding(directory, expected, *, paused_final=None):
     fields = {'pair', 'stage', 'digest', 'epoch', 'session', 'execution'}
     if (not isinstance(expected, dict) or set(expected) != fields or type(expected['epoch']) is not int
             or any(not isinstance(expected[key], str) or not 1 <= len(expected[key]) <= 128
@@ -78,7 +78,14 @@ def current_binding(directory, expected):
         provider_row = db.execute("SELECT value FROM pair_settings WHERE key='reviewer_provider'").fetchone()
         provider = json.loads(provider_row[0]) if provider_row else 'openai'
         producer_row = db.execute("SELECT value FROM pair_settings WHERE key=?", (KEY+expected['execution'],)).fetchone()
-    if (collaboration['id'] != expected['pair'] or collaboration['status'] != 'running'
+    # 暂停时仅允许控制器凭本次已结束的生产者记录收尾，普通回执工具无此入口。
+    if paused_final is None:
+        readable = collaboration['status'] == 'running'
+    else:
+        readable = (collaboration['status'] == 'paused' and collaboration['revision'] == paused_final['revision']
+                    and producer_row is not None and json.loads(producer_row[0]) == paused_final['producer']
+                    and paused_final['producer']['finished'] is True)
+    if (collaboration['id'] != expected['pair'] or not readable
             or directory != Path(collaboration['project']).absolute() / '.codex-pair' / 'state' / expected['pair']
             or not stage or stage['status'] != 'running' or not stage['turn_id']
             or not task or task['requirements_version'] != stage['requirements_version']
@@ -154,8 +161,8 @@ def receipt_items(items, version, *, rollout_items=None):
     return [value for key, value in receipts.items() if key not in conflicts and (not strict_version(version) or representations.get(key)=={'raw','display'})]
 
 
-def verified_turn(directory, expected, *, observer_factory=AppServer):
-    stage, runtime, version, before = current_binding(directory, expected)
+def verified_turn(directory, expected, *, observer_factory=AppServer, paused_final=None):
+    stage, runtime, version, before = current_binding(directory, expected, paused_final=paused_final)
     options = dict(codex_home=runtime['codex_home'],cwd=runtime['cwd'],metadata_only=True)
     if before['producer'] is not None:options['executable']=before['producer']['launch']['file']['path']
     with observer_factory(**options) as observer:
@@ -172,7 +179,7 @@ def verified_turn(directory, expected, *, observer_factory=AppServer):
         member = {'codex_home': runtime['codex_home'], 'cwd': runtime['cwd'], 'session_uuid': runtime['session_uuid']}
         fallback = rollout_command_items(member, thread, stage['turn_id'], producer_version=version, require_terminal=False)
         turn['rollout_items'] = fallback or []
-    if current_binding(directory, expected)[3] != before:
+    if current_binding(directory, expected, paused_final=paused_final)[3] != before:
         raise ValueError('Receipt binding changed during read')
     return turn, version
 

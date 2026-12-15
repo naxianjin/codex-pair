@@ -121,11 +121,18 @@ def final_review_snapshot(store,stage,state):
         fields=('id','digest','status','requirements_version','reviewer_epoch','reviewer_session','execution_id','turn_id','payload','artifact')
         snapshot={'stage':{k:row[k] for k in fields},'binding':permission_binding_snapshot(runtime,parent,state['turn_id']),
                   'producer':store._option(db,KEY+state['execution_id'])}
+        control=db.execute('SELECT status,revision FROM collaborations').fetchone()
+        if control['status']=='paused':
+            snapshot['paused_revision']=control['revision']
         validate_final_snapshot(store,db,snapshot)
         return snapshot
 
 
 def validate_final_snapshot(store,db,snapshot):
+    if 'paused_revision' in snapshot:
+        control=db.execute('SELECT status,revision FROM collaborations').fetchone()
+        if control['status']!='paused' or control['revision']!=snapshot['paused_revision']:
+            fail('Pause changed during settlement / 暂停状态变化，保留原执行待对账')
     original=snapshot['stage']
     stage=db.execute('SELECT * FROM review_stages WHERE id=?',(original['id'],)).fetchone()
     runtime=store._reviewer_row(db);parent=store._member(db,'A')
@@ -486,7 +493,13 @@ class ReviewerController:
         raw=[i.get('text','') for i in notification_messages]
         safe_evidence(encoded(raw))
         with self.store.transaction() as db:self.store.event(db,'review_model_notification',**context,raw_messages=raw)
-        official,version=verified_turn(self.store.directory,self._receipt_binding(stage),observer_factory=observer_factory)
+        paused_final=None
+        if 'paused_revision' in snapshot:
+            if turn.get('id')!=state['turn_id'] or turn.get('status')!='completed':
+                fail('Final turn unverified / 暂停期间仅核对原回合已完成的报告')
+            paused_final={'revision':snapshot['paused_revision'],'producer':snapshot['producer']}
+        official,version=verified_turn(self.store.directory,self._receipt_binding(stage),
+                                       observer_factory=observer_factory,paused_final=paused_final)
         if (turn.get('id')!=state['turn_id'] or official['id']!=state['turn_id']
                 or turn.get('status')!='completed' or official.get('status')!='completed'):
             fail('Final turn unverified / 缺少准确官方完整终态，不结算放行')

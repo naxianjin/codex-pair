@@ -237,7 +237,7 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             guards.enter_context(FileLock(self.control_lock,timeout=30))
             version=db.execute('PRAGMA user_version').fetchone()[0]
             if version==14:return
-            unresolved=db.execute("SELECT 1 FROM messages WHERE delivery_status IN ('delivering','unknown') OR (delivery_status='accepted' AND (remote_status IS NULL OR remote_status IN ('queued','inProgress'))) LIMIT 1").fetchone()
+            unresolved=self._running(db)
             if unresolved:raise PairError('Legacy delivery unresolved / 请先停止旧派发并对账处理中消息，再升级；原状态未移动')
             if version==13 and (
                     db.execute("SELECT 1 FROM reviewer_runtime WHERE state IN ('starting','running','unknown') OR owner IS NOT NULL").fetchone()
