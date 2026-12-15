@@ -648,7 +648,19 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             share=.30 if count<=2 else (.15 if count==3 else .10)
             weights={m:(share if m=='A' else (1-share)/max(1,count-1)) for m in workspaces}
             burden={m:v/max(.01,weights.get(m,1)) for m,v in burden.items()}
-        for row in db.execute("SELECT * FROM tasks WHERE status='pending' ORDER BY priority DESC,created,id").fetchall():
+        # 每等待一分钟增加一个排序点，满分后按登记时间排队，不改写用户优先级。
+        # 同分时先解除直接依赖。候选仍须逐个通过额度、工作树和审批检查。
+        pending=db.execute("""WITH waiting AS (
+            SELECT id,min(100,priority+max(0,CAST((?-created)/60 AS INTEGER))) AS score
+            FROM tasks WHERE status='pending'
+        ), downstream AS (
+            SELECT d.depends_on AS id,count(*) AS children FROM dependencies d
+            JOIN waiting w ON w.id=d.task_id GROUP BY d.depends_on
+        )
+        SELECT t.* FROM waiting w JOIN tasks t ON t.id=w.id LEFT JOIN downstream d ON d.id=w.id
+        ORDER BY w.score DESC,CASE WHEN w.score<100 THEN coalesce(d.children,0) ELSE 0 END DESC,
+                 t.created,t.id""",(time.time(),)).fetchall()
+        for row in pending:
             task=dict(row)
             if task['id'].startswith('pair-plan-') and self._option(db,'closed_scope'):continue
             if any(not self._task_obligation_satisfied(db,r[0]) for r in db.execute('SELECT depends_on FROM dependencies WHERE task_id=?',(task['id'],))):continue
@@ -662,15 +674,14 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             reason='fixed_assignment'
             if task['assignment_mode']=='auto':
                 effective=quotas if balanced else {m:{'reliability':'missing'} for m in candidates}
-                chosen,reason=pair_balance.choose(candidates,task['effort'],effective,burden)
                 if balanced and task['effort']>=5 and any(quotas[m].get('age_seconds',121)>30 for m in candidates):
                     requested=db.execute("SELECT value FROM pair_settings WHERE key=?",('quota_wait:'+task['id'],)).fetchone()
                     if not requested:
                         db.execute('INSERT INTO pair_settings VALUES(?,?)',('quota_wait:'+task['id'],dumps(time.time())))
                     if not requested or time.time()-json.loads(requested[0])<5:
                         db.execute("UPDATE tasks SET assignment_reason='quota_refresh_pending' WHERE id=?",(task['id'],));continue
-                    # 刷新超时不使仍有效的额度事实失效，尤其不能解除已耗尽保护。
-                    chosen,reason=pair_balance.choose(candidates,task['effort'],effective,burden)
+                # 刷新超时不使仍有效的额度事实失效，尤其不能解除已耗尽保护。
+                chosen,reason=pair_balance.choose(candidates,task['effort'],effective,burden)
                 if not chosen:
                     db.execute('UPDATE tasks SET assignment_reason=? WHERE id=?',(reason,task['id']));continue
                 task['assignee']=chosen

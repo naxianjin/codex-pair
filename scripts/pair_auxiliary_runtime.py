@@ -187,6 +187,8 @@ def begin_execution(store, member, session, cwd, execution_id, lease, *, executa
         fail('Auxiliary execution unavailable / 不重复开始已在途或未知执行')
     with store.transaction() as db:
         store._auxiliary_dispatchable(db,task_id=view['stage']['task_id'])
+        if not store._auxiliary_start_available(db,execution_id):
+            fail('Auxiliary capacity reduced / 当前并发已满，保留预留并等待终态')
         config,source=store._auxiliary_config(db,view['reviewer']['config_id'])
         store._auxiliary_quota(db,config,source)
     if view['task']['requires_dynamic']:
@@ -224,6 +226,8 @@ def begin_execution(store, member, session, cwd, execution_id, lease, *, executa
             store._auxiliary_dispatchable(db, task_id=view['stage']['task_id'])
             if current['state'] != 'reserved' or reviewer['state'] != 'reserved':
                 fail('Auxiliary creation changed / 已有创建在途，不重复创建')
+            if not store._auxiliary_start_available(db,execution_id):
+                fail('Auxiliary capacity reduced / 当前并发已满，保留预留并等待终态')
             db.execute("UPDATE auxiliary_sessions SET state='starting',updated=? WHERE id=? AND epoch=?", (time.time(), reviewer_id, current['epoch']))
             db.execute('UPDATE auxiliary_executions SET producer=?,updated=? WHERE id=?',
                        (encoded({'launch': client.producer_launch, 'controls': controls}), time.time(), execution_id))
@@ -583,7 +587,7 @@ class AuxiliaryController:
                                     self.store._auxiliary_dispatchable(db,task_id=origin)
                                     reviewer=db.execute('SELECT config_id FROM auxiliary_sessions WHERE id=?',(execution['reviewer_id'],)).fetchone()
                                     config,source=self.store._auxiliary_config(db,reviewer['config_id']);self.store._auxiliary_quota(db,config,source)
-                                    if self.store._auxiliary_active(db)>policy['concurrency']:continue
+                                    if not self.store._auxiliary_start_available(db,execution['id']):continue
                                     attempt=self.store._option(db,'auxiliary_preparation_dispatch:'+execution['id'],{})
                                     quota=self.store._quotas(db).get(source['id'],{})
                                     context=digest({'task':dict(task),'candidate':candidate['candidate_digest'],'generation':self.store._control_generation(db),'config':config['binding'],

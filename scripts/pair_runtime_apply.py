@@ -38,6 +38,7 @@ def application_gate(store,db,application_id,generation=None):
     recovery=store._recovery_request(db,row['recovery_id'])
     reasons=[reason for reason in store._recovery_gate(db,task_id=recovery['source_task'],action='patch_application') if reason.get('application')!=application_id]
     if reasons or generation is not None and store._control_generation(db)!=generation:fail('Runtime application paused / 新控制事件或其他门禁阻止应用')
+    if store._runtime_unresolved(db):fail('Original execution unresolved / 原执行、审批或审核尚未收尾，不切换运行副本')
     stage=db.execute('SELECT status,digest FROM review_stages WHERE id=?',(row['stage_id'],)).fetchone()
     if not stage or stage['status']!='passed' or stage['digest']!=row['candidate_digest']:fail('Runtime review changed')
     store._formal_passed_stage(db,row['stage_id'])
@@ -171,8 +172,6 @@ class RuntimeApplyMixin:
                 generation=self._control_generation(db)
                 plan=json.loads(row['plan']);recovery=self._recovery_request(db,row['recovery_id']);proposal=json.loads(recovery['proposal'])
                 if plan['verification_contract']!=CHECK_CONTRACT:fail('Runtime verification contract unsupported')
-                policy=self._require_recovery_policy(db,'patch_application')
-                if row['policy_version']!=policy['version'] or row['authorization_version']!=self._authorization_version(db):fail('Runtime application authorization changed')
                 if self._cli_compatibility_gate(db,member,'runtime_switch'):fail('Exact CLI compatibility required')
                 project=Path(db.execute('SELECT project FROM collaborations').fetchone()[0])
                 loaded=self._option(db,'runtime_loaded_v14')
@@ -204,8 +203,6 @@ class RuntimeApplyMixin:
                 locks.enter_context(FileLock(self.control_lock,timeout=30))
                 with self.transaction() as db:
                     application_gate(self,db,application_id,generation)
-                    if self._recovery_unresolved(db):fail('Original execution unresolved')
-                    if db.execute("SELECT 1 FROM auxiliary_executions WHERE state IN ('reserved','starting','running','unknown')").fetchone():fail('Original auxiliary execution unresolved')
                 source=Path(proposal['candidate_root'])
                 candidate_manifest(str(source),proposal['manifest'],proposal['allowed_paths'])
                 manifest=package_manifest(source)

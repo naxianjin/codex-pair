@@ -1098,7 +1098,7 @@ class RecoveryMixin:
             reasons = [reason for reason in self._recovery_gate(db, task_id=recovery['source_task'], action='patch_application') if reason.get('application') != application_id]
             if reasons:
                 fail('Application control gate / 应用期间出现其他控制门禁: ' + encoded(reasons))
-            if self._recovery_unresolved(db):
+            if self._runtime_unresolved(db):
                 return {'id': application_id, 'state': 'waiting_terminal', 'dispatch_blocked': True, 'execution_started': False}
             stage = db.execute('SELECT * FROM review_stages WHERE id=?', (row['stage_id'],)).fetchone()
             if not stage or stage['status'] != 'passed' or stage['digest'] != row['candidate_digest']:
@@ -1169,6 +1169,13 @@ class RecoveryMixin:
             if observer and observer.get('state') == 'gap':
                 reasons.append({'code': 'CONTROL_EVENT_GAP', 'member': target, 'reason': observer['reason'],
                                 'source_identity': observer.get('source_identity'), 'state': 'unverified'})
+                continue
+            # 兼容旧版在记录退避之后、登记控制缺口之前意外退出的状态。
+            retry = self._option(db, 'control_observer_retry:' + target)
+            if retry and db.execute('SELECT 1 FROM members WHERE id=? AND session_uuid=? AND binding_version=?',
+                                    (target, retry.get('session'), retry.get('binding_version'))).fetchone():
+                reasons.append({'code': 'CONTROL_EVENT_GAP', 'member': target, 'reason': 'observer_retry_pending',
+                                'source_identity': None, 'state': 'unverified'})
         return reasons
 
     def _require_recovery_open(self, db, member=None, task_id=None, action='business'):
@@ -1414,6 +1421,12 @@ class RecoveryMixin:
                           (row['id'], actor['id'], actor['session_uuid'], actor['binding_version'])).fetchone()
         if not read or read['digest'] != row['proposal_digest'] or read['read_end'] < len(row['proposal']):
             fail('Recovery material unread / 恢复材料未按准确摘要完整分页读取')
+
+    def _runtime_unresolved(self, db):
+        """运行副本切换涉及全组，不能沿用单项任务的局部放行条件。"""
+        return bool(self._recovery_unresolved(db) or self._auxiliary_active(db)
+                    or db.execute("SELECT 1 FROM reviewer_runtime WHERE owner IS NOT NULL").fetchone()
+                    or db.execute("SELECT 1 FROM recovery_requests WHERE status IN ('running','unknown','report_submitted')").fetchone())
 
     def _recovery_unresolved(self, db, task_id=None, *, ignore_terminal_workspace_activity=False, own_notice=None):
         clause = ' AND task_id=?' if task_id else ''; values = (task_id,) if task_id else ()

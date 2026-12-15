@@ -468,8 +468,8 @@ class AuxiliaryMixin:
         prepared=bool(preparation and preparation['session']==actual['id'] and preparation['epoch']==execution['epoch'])
         if task['role'] in INDEPENDENT_ROLES and db.execute('SELECT 1 FROM auxiliary_executions WHERE session_uuid=? AND charged=1 AND (?=0 OR id<>?)', (actual['id'],int(prepared),execution_id)).fetchone():
             fail('Fresh context required / 复核会话已有实质执行历史')
-        if self._auxiliary_active(db) > self._auxiliary_policy(db)['concurrency']:
-            fail('Auxiliary capacity reduced / 下调后先保留预留，不再新启动')
+        if not self._auxiliary_start_available(db, execution_id):
+            fail('Auxiliary capacity reduced / 当前并发已满，保留预留并等待终态')
         now = time.time()
         db.execute("UPDATE auxiliary_sessions SET session_uuid=?,pool=?,state='starting',proof=?,updated=? WHERE id=? AND epoch=?",
                    (actual['id'], pool, encoded(actual), now, reviewer['id'], execution['epoch']))
@@ -1039,6 +1039,14 @@ class AuxiliaryMixin:
         charged = db.execute('SELECT count(*) FROM auxiliary_executions WHERE audit_id=? AND charged=1', (audit_id,)).fetchone()[0]
         reserved = db.execute("SELECT count(*) FROM auxiliary_executions WHERE audit_id=? AND charged=0 AND state IN ('reserved','starting','running','unknown')", (audit_id,)).fetchone()[0]
         return {'charged': charged, 'reserved': reserved}
+
+    def _auxiliary_start_available(self, db, execution_id):
+        # 预留仍占预算并限制新领取。缩容后，仅未进入启动的其他预留可以排队等待。
+        # 正在创建会话、工具在途和 unknown 均占并发，当前执行只计算一次。
+        waiting = db.execute("""SELECT count(*) FROM auxiliary_executions e
+            JOIN auxiliary_sessions s ON s.id=e.reviewer_id AND s.epoch=e.epoch
+            WHERE e.state='reserved' AND e.id<>? AND s.state='reserved'""",(execution_id,)).fetchone()[0]
+        return self._auxiliary_active(db) - waiting <= self._auxiliary_policy(db)['concurrency']
 
     @staticmethod
     def _auxiliary_active(db):

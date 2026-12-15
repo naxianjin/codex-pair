@@ -64,6 +64,12 @@ class _MemberObserver:
             self.client.close()
             self.client = None
 
+    def _retry_for(self, db, member):
+        retry = self.store._option(db, self.retry_key, {})
+        if (retry.get('session'), retry.get('binding_version')) != (member['session_uuid'], member['binding_version']):
+            return {}
+        return retry
+
     def poll(self):
         """由桥在审核控制器和派发之前调用；本函数不创建或继续模型会话。"""
         with self.store.transaction() as db:
@@ -79,7 +85,7 @@ class _MemberObserver:
                 self.thread = None
             if self.client is None:
                 with self.store.transaction() as db:
-                    retry = self.store._option(db, self.retry_key, {})
+                    retry = self._retry_for(db, member)
                     if retry:
                         if not self.store._recovery_policy_valid(db, 'transport'):
                             return {'observed': False, 'reason': 'transport_recovery_disabled', 'new_work_gated': True}
@@ -97,19 +103,13 @@ class _MemberObserver:
             result = self._read_member(member, path)
             if result.get('observed'):
                 with self.store.transaction() as db:
-                    if self.store._option(db, self.retry_key):
+                    if self._retry_for(db, member):
                         self.store._put(db, self.retry_key, {})
             return result
         except (OSError, ValueError, TypeError, KeyError, TransportError, PairError) as exc:
             self.close()
             self.thread = None
-            with self.store.transaction() as db:
-                retry = self.store._option(db, self.retry_key, {})
-                attempts = retry.get('attempts', 0)
-                self.store._put(db, self.retry_key, {'attempts': attempts,
-                    'next_attempt': time.time() + (5, 15, 30, 30)[min(attempts, 3)],
-                    'session': member['session_uuid'], 'binding_version': member['binding_version']})
-            return self._gap(member, 'member_control_source_unavailable', redact_diagnostic(str(exc)))
+            return self._gap(member, 'member_control_source_unavailable', redact_diagnostic(str(exc)), retry=True)
 
     def _read_member(self, member, path):
         """从已校验的准确路径读取，不执行日志正文中的任何指令。"""
@@ -246,14 +246,20 @@ class _MemberObserver:
             return {'observed': True, 'records': len(records), 'interruptions': pause_ids,
                     'all_executors_stopped': False, 'user_key_proven': False}
 
-    def _gap(self, member, reason, error, source_identity=None):
+    def _gap(self, member, reason, error, source_identity=None, *, retry=False):
         with FileLock(self.store.control_lock, timeout=30), self.store.transaction() as db:
             current = db.execute('SELECT session_uuid,binding_version FROM members WHERE id=?', (member['id'],)).fetchone()
             if not current or tuple(current) != (member['session_uuid'], member['binding_version']):
                 return {'observed': False, 'reason': 'binding_changed_during_observation'}
+            # 退避与禁止新工作的记录必须一起提交，避免重启后遗漏阻塞。
+            if retry:
+                attempts = self._retry_for(db, member).get('attempts', 0)
+                self.store._put(db, self.retry_key, {'attempts': attempts,
+                    'next_attempt': time.time() + (5, 15, 30, 30)[min(attempts, 3)],
+                    'session': member['session_uuid'], 'binding_version': member['binding_version']})
             previous = self.store._option(db, self.state_key, {})
             fingerprint = digest({'reason': reason, 'error': error, 'binding': member['binding_version'], 'source_identity': source_identity})
-            if previous.get('gap_digest') != fingerprint:
+            if previous.get('state') != 'gap' or previous.get('gap_digest') != fingerprint:
                 saved = dict(previous, state='gap', reason=reason, error=error, gap_digest=fingerprint,
                              observed_at=time.time(), session=member['session_uuid'], binding_version=member['binding_version'])
                 if source_identity and not saved.get('source_identity'):

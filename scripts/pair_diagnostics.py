@@ -245,6 +245,10 @@ def render_overview(data):
         lines.append(label+'  '+('  '.join(f'{k}={v}' for k,v in data[key].items()) or '无'))
     lines.append(f"待核对执行 {data['unresolved']}  未结审批 {data['approvals']}  阻塞项 {len(data['blockers'])}")
     hints = {
+        'CONTROL_EVENT_GAP':'控制日志未核实，请先核对原窗口会话和日志来源',
+        'RUNTIME_SWITCH_PENDING':'运行副本正在切换，先核对原进程和切换记录',
+        'RESUME_RECONCILIATION_BLOCKED':'继续请求尚在核查，不重复派发',
+        'PAUSE_NOT_CONFIRMED':'暂停已登记，仍需确认原执行终态',
         'EXECUTION_UNRESOLVED':'先核对原回合和工作区，不要重复派发',
         'APPROVAL_UNRESOLVED':'核对原审批的决定和执行回执',
         'CLI_COMPATIBILITY_UNVERIFIED':'核对原窗口绑定和 CLI 预检记录',
