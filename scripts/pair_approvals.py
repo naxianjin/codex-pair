@@ -70,6 +70,16 @@ def hook_response(decision,reason=''):
 
 
 class ApprovalMixin:
+    def _timeout_key(self, member, operation):
+        return 'approval_timeouts:'+member+':'+operation
+
+    def _approval_attempt(self, db, member, operation, previous=None):
+        # 授权版本或暂停会使许可失效，不清除同一操作已经发生的审批超时。
+        prior = self._option(db, self._timeout_key(member,operation))
+        if prior is None:
+            prior = previous['attempt'] if previous and previous['status']=='expired' else 0
+        return min(2, prior+1)
+
     def _coordination_approval(self,db,row):
         """仅识别本脚本的固定协调子命令，避免汇报审批结果又要求汇报自身的循环。"""
         import shlex
@@ -238,7 +248,8 @@ class ApprovalMixin:
             db.execute('''INSERT INTO approval_requests(id,member,task_id,source_message,review_message,event,digest,status,expires,created,updated,
                 authorization_version,operation_digest,previous_id,attempt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (request_id,member,task_id,source['id'] if source else None,message['id'],dump(safe),summary,'pending',now+timeout,now,now,
-                 version,operation,previous['id'] if continuing else None,previous['attempt']+1 if continuing else 1))
+                 version,operation,previous['id'] if continuing else None,
+                 self._approval_attempt(db,member,operation,previous if continuing else None)))
             if continuing:db.execute("UPDATE approval_requests SET retry_state='requested' WHERE id=?",(previous['id'],))
             hook=self._option(db,'approval_hook',{})
             hook.update(status='callback_observed',last_callback=now)
@@ -271,10 +282,14 @@ class ApprovalMixin:
                 row=db.execute('SELECT * FROM approval_requests WHERE id=?',(request_id,)).fetchone()
             if row['status']=='allowed':
                 db.execute("UPDATE approval_requests SET status='granted',updated=? WHERE id=?",(time.time(),row['id']))
+                self._put(db,self._timeout_key(member,operation_fingerprint(json.loads(row['event']))),0)
                 self.event(db,'approval_granted',approval=row['id'],execution_verified=False)
             return {'status':row['status'],'reason':row['reason'],'digest':row['digest']}
 
     def _expire_approval(self,db,row,reason,*,retry=True):
+        if retry and time.time()>=row['expires']:
+            operation = operation_fingerprint(json.loads(row['event']))
+            self._put(db,self._timeout_key(row['member'],operation),row['attempt'])
         # 已允许但尚未返回的请求也可以失效；已返回的 granted 绝不伪称撤回。
         state=('waiting' if row['attempt']<2 else 'needs_user') if retry else 'cancelled'
         db.execute("UPDATE approval_requests SET status='expired',retry_state=?,reason=?,updated=? WHERE id=?",(state,reason,time.time(),row['id']))

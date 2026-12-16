@@ -193,6 +193,31 @@ def acknowledge_bridge_start(store, nonce):
         return _public(config)
 
 
+def watchdog_summary(store, db):
+    """状态查询只观察锁，不运行守护，不把配置开启误报为进程存活。"""
+    config = _read(store, db)
+    if not config:
+        return {'enabled': False, 'state': 'not_configured'}
+    result = _public(config)
+    if not config['enabled']:
+        return result
+    try:
+        from .pair_core import FileLock, PairError
+    except ImportError:
+        from pair_core import FileLock, PairError
+    path = store.directory / 'watchdog.lock'
+    result['loop_lock'] = 'absent'
+    if path.exists():
+        try:
+            with FileLock(path):
+                result['loop_lock'] = 'free'
+        except PairError as exc:
+            result['loop_lock'] = 'held' if str(exc).startswith('Lock held /') else 'unknown'
+        except OSError:
+            result['loop_lock'] = 'unknown'
+    return result
+
+
 def watchdog_loop(store, cli, *, stop_event=None):
     """不派生守护或模型；下一次正常入口负责发现本守护自身异常。"""
     try:

@@ -379,6 +379,151 @@ class RecoveryMixin:
             return self._settle_supersession(db, actor, source_task, replacement_stage, expected_source_digest,
                                              coverage, idempotency_key, source_stage or '')
 
+    def plan_review_reuse(self, member, session, cwd, stable_id, replacement_stage, expected_digest, source_task):
+        """A 对每个目标单独授权。只使用已固定到独立审核材料的完整覆盖声明。"""
+        if not all(isinstance(x,str) and x.strip() for x in (stable_id,replacement_stage,expected_digest,source_task)):
+            fail('Exact review identifiers required / 请指定根因、审核阶段、摘要和目标任务')
+        with self._recovery_control_transaction() as db:
+            actor = self._a_actor(db, member, session, cwd)
+            if db.execute('SELECT status FROM collaborations').fetchone()[0] != 'running':
+                fail('Inactive collaboration / 暂停或停止时不登记复用')
+            stage = db.execute('SELECT * FROM review_stages WHERE id=?', (replacement_stage,)).fetchone()
+            if not stage or stage['digest'] != expected_digest or stage['status'] not in ('pending','running','passed'):
+                fail('Fixed replacement required / 只接受已固定的新审核阶段')
+            scope = self._review_reuse_scope(db, stable_id, stage, source_task)
+            plan = dict(scope, member=member, session=session, binding=actor['binding_version'],
+                        authorization=self._authorization_version(db))
+            key = digest(plan)
+            previous = self._option(db, 'review_reuse:'+key)
+            if previous:
+                return dict(id=key, state=previous['state'], duplicate=True)
+            plan.update(id=key, state='pending')
+            self._put(db, 'review_reuse:'+key, plan)
+            self.event(db, 'review_reuse_planned', plan=key, task=source_task, stage=replacement_stage)
+            return dict(id=key, state='pending', duplicate=False)
+
+    def _review_reuse_scope(self, db, stable_id, stage, target):
+        relation = self._option(db, 'recovery_relation:'+stable_id)
+        if (not relation or relation['state']!='active' or relation['repair_task']!=stage['task_id']
+                or target not in relation['blocked_tasks'] or target==stage['task_id']):
+            fail('Recovery scope mismatch / 目标不属于这个根因和修复任务')
+        source, fingerprint = self._remaining_source(db, target)
+        payload = json.loads(stage['payload'])
+        fixed = {'task': stage['task_id'], 'requirements_version':stage['requirements_version'],
+                 'allowed_paths':json.loads(db.execute('SELECT allowed_paths FROM tasks WHERE id=?',
+                                                       (stage['task_id'],)).fetchone()[0]),
+                 'artifact':json.loads(stage['artifact']), 'contributors':json.loads(stage['contributors']),
+                 'checks':json.loads(stage['checks']), 'payload':payload}
+        if digest(fixed)!=stage['digest']:
+            fail('Review material mismatch / 阶段内容与固定摘要不符')
+        if not isinstance(payload.get('supersedes'),list):
+            fail('Reviewed coverage missing / 复用必须有已送审的覆盖声明')
+        declarations = [x for x in payload['supersedes'] if isinstance(x,dict)
+                        and x.get('source_task')==target and x.get('source_stage') is None]
+        if len(declarations)!=1 or declarations[0].get('source_digest')!=fingerprint:
+            fail('Reviewed task declaration missing / 目标任务缺少唯一准确的覆盖声明')
+        declaration = declarations[0]
+        if source['requirements_version']!=stage['requirements_version'] or self._task_scope_closed(db, target):
+            fail('Reuse version mismatch / 目标已收尾或需求版本不同')
+        fields = ('baseline','environment','lockfiles')
+        if (not payload.get('baseline') or not isinstance(payload.get('environment'),dict)
+                or not payload['environment'] or not isinstance(payload.get('lockfiles'),list)):
+            fail('Reuse environment missing / 缺少基线、环境或锁文件记录')
+        originals = db.execute("SELECT * FROM review_stages WHERE task_id=? AND status IN ('pending','running','needs_validation','needs_fix')", (target,)).fetchall()
+        if not originals:
+            fail('Original contract missing / 无可核对的原阶段')
+        for old in originals:
+            prior = json.loads(old['payload'])
+            if (prior.get('allow_review_reuse') is not True or old['requirements_version'] != stage['requirements_version']
+                    or any(k not in prior or prior[k]!=payload[k] for k in fields)):
+                fail('Reuse environment changed / 环境、基线或旧契约变化，须独立重审')
+        obligations = self._obligations(payload)
+        if not any(k.startswith('check:') for k in obligations):
+            fail('Reuse checks missing / 缺少必要检查')
+        coverage = declaration.get('coverage')
+        old_items = declaration.get('source_obligations')
+        if not isinstance(coverage,list) or not coverage or not isinstance(old_items,dict):
+            fail('Reuse coverage missing / 缺少逐项映射')
+        for item in coverage:
+            if (not isinstance(item,dict) or not isinstance(item.get('new'),str)
+                    or not isinstance(item.get('old'),str) or item['new'] not in obligations
+                    or old_items.get(item['old']) != obligations[item['new']]):
+                fail('Reuse obligations differ / 不同验收项或命令不得互相抵扣')
+        return dict(stable_id=stable_id, relation_digest=digest(relation), stage=stage['id'],
+                    stage_digest=stage['digest'], task=target, source_digest=fingerprint,
+                    originals=digest(sorted((r['id'],r['payload'],r['artifact'],r['evidence']) for r in originals)),
+                    coverage=coverage)
+
+    def cancel_review_reuse(self, member, session, cwd, plan_id):
+        if not isinstance(plan_id,str) or not plan_id:
+            fail('Plan ID required / 需要准确计划编号')
+        with self._recovery_control_transaction() as db:
+            self._a_actor(db, member, session, cwd)
+            key = 'review_reuse:'+plan_id
+            plan = self._option(db, key)
+            if not plan or plan['state']!='pending':
+                fail('Pending plan required / 仅可取消待结算计划')
+            plan['state']='cancelled'
+            self._put(db, key, plan)
+            self.event(db, 'review_reuse_cancelled', plan=plan_id)
+            return {'id':plan_id, 'state':'cancelled'}
+
+    def review_reuse_status(self, member, session, cwd):
+        with self.transaction() as db:
+            self._a_actor(db, member, session, cwd)
+            plans = []
+            for row in db.execute("SELECT value FROM pair_settings WHERE key GLOB 'review_reuse:*' ORDER BY key"):
+                plan = json.loads(row[0])
+                view = {k:plan.get(k) for k in ('id','state','task','stage','stable_id','reason','supersession')}
+                if view['supersession']:
+                    link = db.execute('SELECT * FROM obligation_supersessions WHERE id=?',(view['supersession'],)).fetchone()
+                    view['effective'] = bool(link and self._supersession_current(db, link))
+                plans.append(view)
+            return {'plans':plans}
+
+    def _review_reuse_tick(self, db):
+        try:
+            from .pair_core import PairError
+        except ImportError:
+            from pair_core import PairError
+        if db.execute('SELECT status FROM collaborations').fetchone()[0]!='running':
+            return
+        pending = db.execute("""SELECT key,value FROM pair_settings WHERE key GLOB 'review_reuse:*'
+                                AND json_extract(value,'$.state')='pending'""").fetchall()
+        for key, raw in pending:
+            plan = json.loads(raw)
+            stage = db.execute('SELECT * FROM review_stages WHERE id=?', (plan['stage'],)).fetchone()
+            if stage and stage['status'] in ('running','pending'):
+                continue
+            db.execute('SAVEPOINT reuse_target')
+            try:
+                actor = self._member(db, plan['member'])
+                if (plan['authorization'] != self._authorization_version(db)
+                        or plan['member']!=self._option(db,'approval_authority','A')
+                        or actor['binding_version']!=plan['binding'] or actor['session_uuid']!=plan['session']
+                        or actor['lifecycle']!='active' or not stage or stage['status']!='passed'):
+                    fail('Reuse authority or review changed / 授权、绑定或审核状态已变化')
+                scope = self._review_reuse_scope(db, plan['stable_id'], stage, plan['task'])
+                if any(plan[k]!=v for k,v in scope.items()):
+                    fail('Reuse material changed / 候选或适用范围已变化')
+                self._require_recovery_open(db, member=plan['member'], task_id=plan['task'], action='review')
+                self._require_recovery_open(db, member=plan['member'], task_id=stage['task_id'], action='review')
+                result = self._settle_supersession(db, actor, plan['task'], plan['stage'],
+                    plan['source_digest'], plan['coverage'], 'reuse:'+plan['id'], '')
+                if not result['effective']:
+                    fail('Inactive replacement / 替代已失效')
+                plan.update(state='settled', supersession=result['id'])
+                plan.pop('reason', None)
+                db.execute('INSERT INTO recovery_outbox(id,recipient,body,task_id,created) VALUES(?,?,?,?,?)',
+                    ('reuse:'+plan['id'],plan['member'],'已核对独立审核覆盖，保留原报告。任务 '+plan['task'],plan['task'],time.time()))
+            except PairError as exc:
+                db.execute('ROLLBACK TO reuse_target')
+                plan['reason']=str(exc)
+            finally:
+                db.execute('RELEASE reuse_target')
+            if plan!=json.loads(raw):
+                self._put(db, key, plan)
+
     def recover_safe(self, member, session, cwd, *, intent_ids=None):
         if intent_ids is not None and (not isinstance(intent_ids, list) or any(not isinstance(key, str) for key in intent_ids)):
             fail('Exact intents required / 指定接续意图必须使用ID列表')
@@ -767,6 +912,21 @@ class RecoveryMixin:
                  'turn': stage['turn_id'], 'report_digest': digest(json.loads(stage['evidence'])) if stage['evidence'] else None}
         if proof != json.loads(relation['replacement_proof']):
             return False
+        if relation['idempotency_key'].startswith('reuse:'):
+            try:
+                from .pair_core import PairError
+            except ImportError:
+                from pair_core import PairError
+            plan = self._option(db, 'review_reuse:'+relation['idempotency_key'][6:])
+            if not plan or plan['state']=='cancelled':
+                return False
+            try:
+                current = self._review_reuse_scope(db, plan['stable_id'], stage, relation['source_task'])
+                self._formal_passed_stage(db, stage['id'])
+            except PairError:
+                return False
+            if any(plan[k]!=v for k,v in current.items()):
+                return False
         if relation['source_stage']:
             source = db.execute('SELECT digest FROM review_stages WHERE id=? AND task_id=?', (relation['source_stage'], relation['source_task'])).fetchone()
             return bool(source and source[0] == relation['source_digest'])
@@ -919,10 +1079,34 @@ class RecoveryMixin:
             self._require_recovery_read(db, row, actor)
             if db.execute("SELECT 1 FROM recovery_requests WHERE status IN ('claimed','running','report_submitted','unknown')").fetchone():
                 return {'claimed': False, 'reason': 'recovery_channel_occupied'}
+            ahead = self._earlier_ready_recovery(db, recovery_id)
+            if ahead:
+                return {'claimed': False, 'reason': 'earlier_recovery_ready', 'ahead': ahead}
             token = secrets.token_hex(24)
             db.execute("UPDATE recovery_requests SET status='claimed',claim_token=?,updated=? WHERE id=?", (token, time.time(), recovery_id))
             self.event(db, 'recovery_claimed', recovery=recovery_id, member=member)
             return {'claimed': True, 'id': recovery_id, 'token': token, 'execution_not_started': True}
+
+    def _earlier_ready_recovery(self, db, recovery_id):
+        """同一写事务内按登记顺序比较。未读完、已失效或受限的请求不占用空闲通道。"""
+        try:
+            from .pair_core import PairError
+        except ImportError:
+            from pair_core import PairError
+        earlier = db.execute("""SELECT * FROM recovery_requests WHERE status='queued'
+            AND rowid < (SELECT rowid FROM recovery_requests WHERE id=?)
+            AND expires_at>? ORDER BY rowid""", (recovery_id, time.time()))
+        for item in earlier:
+            try:
+                actor = self._member(db, item['reviewer'])
+                self._recovery_binding(item, actor)
+                self._require_recovery_read(db, item, actor)
+                self._require_recovery_open(db, member=actor['id'], task_id=item['source_task'], action='review_recovery')
+                self._validate_recovery_permit(db, item, actor)
+            except (PairError, FileNotFoundError):
+                continue
+            return item['id']
+        return None
 
     def recover_review_claim(self, member, session, cwd, recovery_id):
         with self.transaction() as db:
@@ -1223,6 +1407,7 @@ class RecoveryMixin:
             task_id=task_id, recipient=self._coordinator(db))
 
     def _recovery_tick(self, db):
+        self._review_reuse_tick(db)
         # 只登记一次缺交付提示；未接上真实控制入口时不借 tick 自动放行业务。
         for row in db.execute("""SELECT m.id,m.recipient,m.task_id,t.status FROM messages m JOIN tasks t ON t.id=m.task_id
                  WHERE m.kind='task' AND m.remote_status='completed' AND m.process_status<>'completed'

@@ -49,6 +49,8 @@ class ManagedApprovalMixin:
         return super().consume_reviewer_checkpoint(member,session,cwd,fingerprint,plan)
 
     def _expire_managed(self,db,row,retry):
+        if retry in ('waiting','needs_user') and time.time()>=row['expires']:
+            self._put(db,self._timeout_key('managed',row['operation']),row['attempt'])
         db.execute("UPDATE managed_permissions SET status='expired',retry_state=? WHERE id=?",(retry,row['id']))
         db.execute("UPDATE messages SET process_status='completed' WHERE id=?",(row['review_message'],))
         if retry=='needs_user':
@@ -80,7 +82,7 @@ class ManagedApprovalMixin:
             message=self._send(db,a,a,'隐藏审核 CLI 原生单次权限请求，只审核既有用户授权及 A 当前实际权限；不执行请求操作。\n'+encoded(request)+'\napproval='+key+'\ndigest='+fingerprint,
                 kind='approval_review',dedupe_key='managed-approval:'+key)
             db.execute('''INSERT INTO managed_permissions(id,epoch,session,execution_id,request,digest,operation,authorization_version,status,expires,review_message,attempt,created)
-                VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?)''',(key,epoch,session,execution_id,encoded(request),fingerprint,operation,self._authorization_version(db),now+180,message['id'],old['attempt']+1 if old else 1,now))
+                VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?)''',(key,epoch,session,execution_id,encoded(request),fingerprint,operation,self._authorization_version(db),now+180,message['id'],self._approval_attempt(db,'managed',operation,old),now))
             return {'id':key,'digest':fingerprint}
 
     def _managed_execution_task(self,db,execution_id,epoch,session):
@@ -106,6 +108,7 @@ class ManagedApprovalMixin:
                 return {'status':'expired','reason':'A did not authorize / 原生请求未获当前有效单次批准'}
             if row['status']=='allowed':
                 db.execute("UPDATE managed_permissions SET status='granted' WHERE id=?",(key,))
+                self._put(db,self._timeout_key('managed',row['operation']),0)
             return {'status':row['status'],'reason':row['reason']}
 
     def review_approval(self,member,session,cwd,request_id,token,summary,decision,reason,*,within_permissions=False,capability_evidence=None):

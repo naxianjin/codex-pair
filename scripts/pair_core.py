@@ -1474,6 +1474,12 @@ class Store(RuntimeApplyMixin, HiddenHandoffMixin, ControlRuntimeMixin, Recovery
             if result['pair']['status']=='running' and result['tasks'] and all(t['status'] in ('completed','integrated') for t in result['tasks']) and not goal_done and not self._option(db,'closed_scope'):waiting.append({'reason':'等待自动登记后续规划任务'})
             for stage in result['stages']['queue']:
                 if stage['status']!='passed':waiting.append({'stage':stage['id'],'status':stage['status'],'who_can_unblock':'原A/隐藏审核者','evidence_needed':'固定版本、必要验证和有效审核记录'})
+            try:from .pair_watchdog import watchdog_summary
+            except ImportError:from pair_watchdog import watchdog_summary
+            watchdog=watchdog_summary(self,db)
+            result['watchdog']=watchdog
+            if watchdog.get('enabled') and watchdog.get('loop_lock')!='held':
+                waiting.append({'reason':'消息桥守护未确认运行，请核对原守护进程及重启记录，状态查询不会自动重启'})
             result['waiting']=waiting
             result['runtime'].update(lock_held=held,probe_confirmed=bool(nonce and db.execute('SELECT probe_ack FROM runtime').fetchone()[0]==nonce))
             for member in result['members']:
@@ -1607,6 +1613,20 @@ class Daemon:
         self.watchdog_recovery=watchdog_recovery
         self._observe_errors={}
 
+    def _continuation_ready(self, db, message):
+        if message['kind']!='task':
+            return True
+        try:from .pair_git import GitError
+        except ImportError:from pair_git import GitError
+        try:
+            self.store._require_continuation_claim(db, message['task_id'], message['recipient'])
+        except (PairError, OSError, GitError) as exc:
+            reason = 'Continuation blocked / 接续依据已失效或无法核实：' + redact_diagnostic(str(exc))[:300]
+            if message['error'] != reason:
+                db.execute('UPDATE messages SET error=? WHERE id=?', (reason, message['id']))
+            return False
+        return True
+
     def _begin(self):
         with self.store.transaction() as db:
             if db.execute('SELECT status FROM collaborations').fetchone()[0]!='running':
@@ -1617,7 +1637,10 @@ class Daemon:
                     AND a.detail LIKE 'Queue message exceeds Windows command-line limit / %')<?
                 AND (m.kind<>'task' OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=m.task_id AND t.status='active'))
                 AND (? IS NULL OR m.recipient=?)
-                ORDER BY CASE m.kind WHEN 'approval_review' THEN 0 WHEN 'blocked' THEN 1 WHEN 'question' THEN 2 WHEN 'checkpoint' THEN 3 WHEN 'checkpoint_resume' THEN 3 WHEN 'result' THEN 4 ELSE 5 END,m.created,m.id""",(time.time(),self.max_attempts,self.member_id,self.member_id)).fetchall()
+                ORDER BY CASE m.kind WHEN 'approval_review' THEN 0 WHEN 'blocked' THEN 1 WHEN 'question' THEN 2
+                    WHEN 'checkpoint' THEN 3 WHEN 'checkpoint_resume' THEN 3 WHEN 'result' THEN 4
+                    WHEN 'execution_request' THEN 5 WHEN 'execution_result' THEN 5 ELSE 6 END,
+                    m.created,m.id""",(time.time(),self.max_attempts,self.member_id,self.member_id)).fetchall()
             members={r['id']:dict(r) for r in db.execute('SELECT * FROM members')}
             busy=[r for r in self.store._running(db) if r['id'] not in self.store._settled_checkpoint_receipts(db)]
             busy_workspaces={member_workspace(members[r['recipient']]) for r in busy}
@@ -1627,7 +1650,8 @@ class Daemon:
                           and not self.store._integration_notice_blocked(db,m)
                           and (m['kind']!='task' or not self.store._recovery_gate(db,member=m['recipient'],task_id=m['task_id']))
                 and (m['kind']=='approval_review' or member_workspace(members[m['recipient']]) not in busy_workspaces)
-                and (m['dedupe_key']!='window-ready' or self.store.window_verified(db))),None)
+                and (m['dedupe_key']!='window-ready' or self.store.window_verified(db))
+                and self._continuation_ready(db,m)),None)
             if not message:return None
             if message['task_id'] and message['kind']=='task':
                 if db.execute('SELECT status FROM tasks WHERE id=?',(message['task_id'],)).fetchone()[0]!='active':
